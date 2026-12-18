@@ -111,4 +111,13 @@ Output patterns take `{locale}`, `{filename}` (the delivered file's name), `{sou
 through a symlinked folder or file, and never into `.git/`, `.github/`, lockfiles, `package.json`
 or `.env` files.
 
+## Glama MCP Server Listing
+
+[![sakyti-app/cli MCP server](https://glama.ai/mcp/servers/sakyti-app/cli/badges/score.svg)](https://glama.ai/mcp/servers/sakyti-app/cli)
+
+On the [Sakyti Localization Glama listing](https://glama.ai/mcp/servers/sakyti-app/cli), you can:
+
+- browse the server's 12 MCP tools and check its quality score
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
+
 MIT licensed.
