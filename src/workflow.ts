@@ -1,0 +1,617 @@
+/**
+ * The localization loop over `/api/v1`, shared by the `sakyti` CLI, the `sakyti-mcp` server and
+ * the GitHub Action: upload and wait for the check, plan and start orders, wait for runs, and
+ * pull a delivered version into a directory.
+ *
+ * Pushing a file follows the delta-update rule (B5) exactly:
+ * 1. A mapped file is its lineage. Its latest version is read from the server by that lineage;
+ *    the new bytes are uploaded with `supersedes_upload_id` = that version, under an idempotency
+ *    key derived from the request, and the upload is polled until `accepted` or `rejected`.
+ * 2. Only after acceptance are the project's files read again; each target language's update is
+ *    bound to the offer for exactly that upload: its `delivery_line_id` and `base_run_id`.
+ * 3. A language with no such offer is reported with the reason the files page shows (busy,
+ *    stale, ambiguous, never delivered, sample only, ended) and is never ordered at full price.
+ *    A full order is placed only for a file no mapping names, and only when the project has no
+ *    unmapped source of the same name, or when the caller asks for `full` explicitly.
+ */
+
+import { createHash } from "node:crypto";
+
+import type { SakytiClient } from "./client.js";
+import { SakytiApiError, SakytiUsageError } from "./errors.js";
+import type { FileMapping } from "./manifest.js";
+import { commitWrite, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
+import {
+  TERMINAL_RUN_STATES,
+  type Choice,
+  type Currency,
+  type DeliveryReport,
+  type Order,
+  type OrderBody,
+  type ProjectFiles,
+  type Quote,
+  type Upload,
+  type UploadKind,
+  type UpdateMode,
+} from "./types.js";
+
+export type Sleep = (ms: number) => Promise<void>;
+const realSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function sha256Hex(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** The name the server stores for an uploaded file (`intake.uploads.clean_filename`). */
+export function serverFilename(name: string): string {
+  const cleaned = Array.from(name.replace(/\0/g, "").replace(/[/\\]/g, "_")).slice(0, 255).join("");
+  return cleaned || "upload";
+}
+
+/** A stable `Idempotency-Key`: the same logical upload always sends the same key. */
+export function uploadKey(request: {
+  projectId: string;
+  path: string;
+  filename: string;
+  sha256: string;
+  supersedesUploadId: string | null;
+  kind: UploadKind;
+  rightsAttested: boolean;
+}): string {
+  return `up_${sha256Hex(canonical(request)).slice(0, 40)}`;
+}
+
+/** A stable `start_key`: the same order request on the same upload always sends the same key. */
+export function startKey(uploadId: string, choice: Choice): string {
+  const logical = {
+    upload_id: uploadId,
+    target_locales: [...choice.target_locales].sort(),
+    sample: Boolean(choice.sample),
+    update: choice.update
+      ? {
+          mode: choice.update.mode,
+          delivery_line_id: choice.update.delivery_line_id,
+          base_run_id: choice.update.base_run_id ?? null,
+        }
+      : null,
+    selected_pages: [...(choice.selected_pages ?? [])].sort((a, b) => a - b),
+    glossary_upload_ids: [...(choice.glossary_upload_ids ?? [])].sort(),
+    reference_upload_ids: [...(choice.reference_upload_ids ?? [])].sort(),
+  };
+  return `st_${sha256Hex(canonical(logical)).slice(0, 40)}`;
+}
+
+export function formatMoney(minor: number, currency: string): string {
+  const code = currency.toLowerCase();
+  if (code === "jpy") return `¥${minor.toLocaleString("en-US")}`;
+  if (code === "usd") return `$${(minor / 100).toFixed(2)}`;
+  return `${minor} ${currency} (minor units)`;
+}
+
+/** The quoted quantity per unit, e.g. {word: 120}. */
+export function quantities(quote: Quote): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const line of quote.lines) out[line.unit] = (out[line.unit] ?? 0) + line.quantity;
+  return out;
+}
+
+export function describeQuantities(byUnit: Record<string, number>): string {
+  const parts = Object.entries(byUnit).map(([unit, n]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return parts.length ? parts.join(", ") : "nothing billable";
+}
+
+function asCurrency(value: string): Currency {
+  if (value === "usd" || value === "jpy") return value;
+  throw new SakytiUsageError(`The quote's currency ${JSON.stringify(value)} is not one this client can order in.`);
+}
+
+/** Poll delays: 0.5 s, 1 s, 2 s, then every 5 s. */
+function pollDelay(attempt: number): number {
+  return Math.min(500 * 2 ** attempt, 5000);
+}
+
+export interface Clock {
+  sleep?: Sleep;
+  now?: () => number;
+}
+
+/** Poll an upload until its check ends (`accepted` or `rejected`) or `waitMs` passes. */
+export async function waitForUpload(
+  client: SakytiClient,
+  upload: Upload,
+  waitMs: number,
+  clock: Clock = {},
+): Promise<{ upload: Upload; timedOut: boolean }> {
+  const sleep = clock.sleep ?? realSleep;
+  const now = clock.now ?? Date.now;
+  const deadline = now() + waitMs;
+  let current = upload;
+  for (let attempt = 0; ; attempt++) {
+    if (current.status === "accepted" || current.status === "rejected") return { upload: current, timedOut: false };
+    const delay = pollDelay(attempt);
+    if (now() + delay > deadline) return { upload: current, timedOut: true };
+    await sleep(delay);
+    current = await client.getUpload(current.id);
+  }
+}
+
+/** Poll an order until every run ended (or the order did) or `waitMs` passes. */
+export async function waitForOrder(
+  client: SakytiClient,
+  orderId: string,
+  waitMs: number,
+  clock: Clock = {},
+): Promise<{ order: Order; timedOut: boolean }> {
+  const sleep = clock.sleep ?? realSleep;
+  const now = clock.now ?? Date.now;
+  const deadline = now() + waitMs;
+  for (let attempt = 0; ; attempt++) {
+    const order = await client.getOrder(orderId);
+    const settled =
+      order.status === "completed" ||
+      order.status === "cancelled" ||
+      (order.runs.length > 0 && order.runs.every((run) => TERMINAL_RUN_STATES.has(run.status)));
+    if (settled || order.status === "awaiting_payment") return { order, timedOut: false };
+    const delay = pollDelay(attempt);
+    if (now() + delay > deadline) return { order, timedOut: true };
+    await sleep(delay);
+  }
+}
+
+// --- planning updates -----------------------------------------------------------------------
+
+export type SkipCode =
+  | "busy"
+  | "stale"
+  | "ambiguous"
+  | "not_delivered"
+  | "sample_only"
+  | "ended"
+  | "no_offer"
+  | "up_to_date";
+
+export type LocalePlan =
+  | { locale: string; action: "update"; deliveryLineId: string; baseRunId: string }
+  | { locale: string; action: "skip"; code: SkipCode; message: string };
+
+const SKIP_MESSAGES: Record<SkipCode, (locale: string) => string> = {
+  busy: (l) => `${l}: an order or update of this file in ${l} is still in progress; push again once it is delivered`,
+  stale: (l) => `${l}: a newer version of this file is now its latest on Sakyti; run \`sakyti init\` to refresh the mapping, then push again`,
+  ambiguous: (l) => `${l}: more than one delivered series offers an update of this version in ${l}; choose one in the portal`,
+  not_delivered: (l) => `${l}: this file has never been delivered in ${l}; order it explicitly with --mode full`,
+  sample_only: (l) => `${l}: only a sample of this file was delivered in ${l}; updates continue full deliveries`,
+  ended: (l) => `${l}: the last order of this file in ${l} ended without a current delivery`,
+  no_offer: (l) => `${l}: the delivered version cannot take an update now (it may have expired, or an update is pending); see the portal`,
+  up_to_date: (l) => `${l}: already delivered for this version`,
+};
+
+function skip(locale: string, code: SkipCode): LocalePlan {
+  return { locale, action: "skip", code, message: SKIP_MESSAGES[code](locale) };
+}
+
+/**
+ * Each target language's update for `uploadId`, read from the files page read after that upload
+ * was accepted. `fresh` is false when no new version was uploaded (the bytes were unchanged), so a
+ * delivered language without an offer is up to date rather than refused.
+ */
+export function planUpdates(
+  files: ProjectFiles,
+  lineageId: string,
+  uploadId: string,
+  locales: string[],
+  fresh: boolean,
+): LocalePlan[] {
+  const source = files.sources.find((s) => s.lineage_upload_id === lineageId);
+  return locales.map((locale) => {
+    const offers = files.update_offers.filter((o) => o.target_locale === locale && o.upload_id === uploadId);
+    if (offers.length > 1) return skip(locale, "ambiguous");
+    const [offer] = offers;
+    if (offer) {
+      return { locale, action: "update", deliveryLineId: offer.delivery_line_id, baseRunId: offer.base_run_id };
+    }
+    if (source && source.latest_upload_id !== uploadId) return skip(locale, "stale");
+    const language = source?.languages.find((l) => l.target_locale === locale);
+    if (!language || language.state === "not_started") return skip(locale, "not_delivered");
+    if (language.state === "in_progress") return skip(locale, "busy");
+    if (language.state === "sample_delivered") return skip(locale, "sample_only");
+    if (language.state === "ended") return skip(locale, "ended");
+    return skip(locale, fresh ? "no_offer" : "up_to_date");
+  });
+}
+
+// --- pushing one file -----------------------------------------------------------------------
+
+export type PushMode = "update" | "full";
+
+export interface PushOptions {
+  /** Target languages; empty means every language this version has an update offer for. */
+  locales: string[];
+  mode: PushMode;
+  updateMode: UpdateMode;
+  sample: boolean;
+  rightsAttested: boolean;
+  glossaryUploadIds: string[];
+  referenceUploadIds: string[];
+  waitMs: number;
+}
+
+export interface PushContext extends Clock {
+  client: SakytiClient;
+  projectId: string;
+  /** Lineages other entries of the mapping name; a new file never claims one of them. */
+  mappedLineages: ReadonlySet<string>;
+}
+
+export type PushOutcome = "ordered" | "uploaded" | "unchanged" | "rejected" | "refused" | "timeout";
+
+export interface LocaleResult {
+  locales: string[];
+  action: "update" | "full" | "sample" | "skip";
+  code?: SkipCode;
+  message?: string;
+  quote?: Quote;
+  order?: Order;
+  error?: { status: number; code: string; hint: string; params: Record<string, string | number> };
+  /**
+   * Set when the server committed the order but a later step failed: Stripe Checkout, after a paid
+   * order's admission, answers an error naming `order_id` and `payment_id`. The order exists and
+   * waits for payment; `POST /api/v1/orders/{order_id}/checkout` retries Checkout.
+   */
+  recovery?: { order_id: string; payment_id: string | null };
+}
+
+export interface PushResult {
+  path: string;
+  outcome: PushOutcome;
+  upload: Upload | null;
+  /** The mapping to store for this path once the upload was accepted. */
+  mapping: FileMapping | null;
+  refusal: { code: string; message: string } | null;
+  results: LocaleResult[];
+}
+
+function refused(path: string, code: string, message: string, upload: Upload | null = null): PushResult {
+  return { path, outcome: "refused", upload, mapping: null, refusal: { code, message }, results: [] };
+}
+
+async function order(
+  ctx: PushContext,
+  uploadId: string,
+  choice: Choice,
+  action: LocaleResult["action"],
+  rightsAttested: boolean,
+): Promise<LocaleResult> {
+  const result: LocaleResult = { locales: choice.target_locales, action };
+  try {
+    const quote = await ctx.client.quote(uploadId, choice);
+    result.quote = quote;
+    const body: OrderBody = {
+      ...choice,
+      start_key: startKey(uploadId, choice),
+      quoted_subtotal_minor: quote.subtotal_minor,
+      quoted_currency: asCurrency(quote.currency),
+      rights_attested: rightsAttested,
+    };
+    result.order = await ctx.client.startOrder(uploadId, body);
+  } catch (error) {
+    if (!(error instanceof SakytiApiError)) throw error;
+    result.error = { status: error.status, code: error.code, hint: error.hint, params: error.params };
+    const { order_id: orderId, payment_id: paymentId } = error.params;
+    if (typeof orderId === "string") {
+      result.recovery = { order_id: orderId, payment_id: typeof paymentId === "string" ? paymentId : null };
+      try {
+        result.order = await ctx.client.getOrder(orderId);
+      } catch (lookup) {
+        if (!(lookup instanceof SakytiApiError)) throw lookup;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Push one repository file: upload it as the next version of its lineage (or as a new file), wait
+ * for the check, then order updates bound to the offers for exactly that version (or, for a new
+ * file or `mode: "full"`, one full order of the target languages).
+ */
+export async function pushFile(
+  ctx: PushContext,
+  path: string,
+  bytes: Uint8Array,
+  mapping: FileMapping | null,
+  options: PushOptions,
+): Promise<PushResult> {
+  const { client, projectId } = ctx;
+  const filename = serverFilename(path.split("/").pop() as string);
+  const digest = sha256Hex(bytes);
+  const before = await client.projectFiles(projectId);
+  const lineage = mapping?.lineage_upload_id ?? null;
+  let supersedes: string | null = null;
+  let unchanged: Upload | null = null;
+
+  if (lineage) {
+    const source = before.sources.find((s) => s.lineage_upload_id === lineage);
+    if (!source) {
+      return refused(
+        path,
+        "mapped_lineage_missing",
+        `${path} is mapped to lineage ${lineage}, which this project does not have as an accepted source file. Fix the mapping with \`sakyti init\`; it is never re-uploaded as a new file.`,
+      );
+    }
+    if (before.checking.some((u) => u.lineage_upload_id === lineage)) {
+      return refused(path, "busy", `${path}: a newer version of this file is still being checked; push again when the check ends.`);
+    }
+    supersedes = source.latest_upload_id;
+    if (source.current.content_checksum === `sha256:${digest}`) unchanged = source.current;
+  } else {
+    const twins = before.sources.filter((s) => s.filename === filename && !ctx.mappedLineages.has(s.lineage_upload_id));
+    if (twins.length > 0) {
+      return refused(
+        path,
+        "ambiguous_name",
+        `${path} is not mapped, but the project already has ${twins.length} source file(s) named ${filename} that no mapped path names. Map it first (\`sakyti init --map ${path}=<lineage_upload_id>\`) so it updates that file instead of being ordered again at full price.`,
+      );
+    }
+  }
+
+  let upload: Upload;
+  let fresh = true;
+  if (unchanged) {
+    upload = unchanged;
+    fresh = false;
+  } else {
+    const kind: UploadKind = "source_files";
+    const key = uploadKey({
+      projectId,
+      path,
+      filename,
+      sha256: digest,
+      supersedesUploadId: supersedes,
+      kind,
+      rightsAttested: options.rightsAttested,
+    });
+    const sent = await client.upload(projectId, {
+      filename,
+      bytes,
+      kind,
+      supersedesUploadId: supersedes,
+      rightsAttested: options.rightsAttested,
+      idempotencyKey: key,
+    });
+    const waited = await waitForUpload(client, sent.upload, options.waitMs, ctx);
+    upload = waited.upload;
+    if (waited.timedOut) {
+      return {
+        path,
+        outcome: "timeout",
+        upload,
+        mapping: null,
+        refusal: { code: "timeout", message: `${path}: the check of upload ${upload.id} has not ended yet; push again later (the same upload is reused).` },
+        results: [],
+      };
+    }
+    if (upload.status === "rejected") {
+      return {
+        path,
+        outcome: "rejected",
+        upload,
+        mapping: null,
+        refusal: { code: upload.rejection_code ?? "rejected", message: `${path} was rejected by the file check (${upload.rejection_code ?? "no code"}).` },
+        results: [],
+      };
+    }
+  }
+
+  const newMapping: FileMapping = { lineage_upload_id: upload.lineage_upload_id, latest_upload_id: upload.id };
+  const attachments = {
+    glossary_upload_ids: options.glossaryUploadIds,
+    reference_upload_ids: options.referenceUploadIds,
+  };
+  const results: LocaleResult[] = [];
+
+  if (lineage && options.mode === "update") {
+    // B5: the offers exist only once this version is accepted, so read them now.
+    const after = await client.projectFiles(projectId);
+    const locales = options.locales.length
+      ? options.locales
+      : [...new Set(after.update_offers.filter((o) => o.upload_id === upload.id).map((o) => o.target_locale))];
+    for (const plan of planUpdates(after, lineage, upload.id, locales, fresh)) {
+      if (plan.action === "skip") {
+        results.push({ locales: [plan.locale], action: "skip", code: plan.code, message: plan.message });
+        continue;
+      }
+      const choice: Choice = {
+        target_locales: [plan.locale],
+        update: { mode: options.updateMode, delivery_line_id: plan.deliveryLineId, base_run_id: plan.baseRunId },
+        ...attachments,
+      };
+      results.push(await order(ctx, upload.id, choice, "update", options.rightsAttested));
+    }
+  } else if (options.locales.length && (fresh || options.mode === "full")) {
+    const choice: Choice = { target_locales: [...options.locales], sample: options.sample, ...attachments };
+    results.push(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options.rightsAttested));
+  }
+
+  const orderedAny = results.some((r) => r.order);
+  return {
+    path,
+    outcome: orderedAny ? "ordered" : fresh ? "uploaded" : "unchanged",
+    upload,
+    mapping: newMapping,
+    refusal: null,
+    results,
+  };
+}
+
+// --- pulling a delivered version ------------------------------------------------------------
+
+export interface PullTarget {
+  /** The delivered file's name inside its version. */
+  name: string;
+  checksum: string;
+  plan: PlannedWrite;
+}
+
+export interface PullResult {
+  delivery: {
+    id: string;
+    status: string;
+    target_locale: string;
+    version: number;
+    superseded_by_id: string | null;
+    source_filename: string | null;
+  };
+  written: string[];
+  report: {
+    strings_total: number | null;
+    strings_delivered: number | null;
+    words_total: number | null;
+    words_clean: number | null;
+    open_questions: number;
+    flagged_strings: number;
+    checks: { code: string; ok: boolean }[];
+    has_exceptions: boolean;
+  } | null;
+}
+
+export interface PatternValues {
+  locale: string;
+  /** The source file's repository-relative directory, "" at the root. */
+  sourceDir: string;
+  sourceName: string;
+}
+
+const PLACEHOLDER = /\{([a-z_]+)\}/g;
+const ALLOWED_PLACEHOLDERS = new Set(["locale", "filename", "source_dir", "source_name"]);
+
+/** Refuse an output pattern that is absolute, climbs with `..`, or names an unknown placeholder. */
+export function checkPattern(pattern: string): string {
+  for (const match of pattern.matchAll(PLACEHOLDER)) {
+    if (!ALLOWED_PLACEHOLDERS.has(match[1] as string)) {
+      throw new SakytiUsageError(`Unknown placeholder {${match[1]}} in ${JSON.stringify(pattern)}; use {locale}, {filename}, {source_dir} or {source_name}.`);
+    }
+  }
+  if (!pattern.includes("{filename}")) {
+    throw new SakytiUsageError(`The output pattern ${JSON.stringify(pattern)} must contain {filename}.`);
+  }
+  relativeSegments(pattern.replace(/\{source_dir\}\/?/g, "d/").replace(PLACEHOLDER, "x"));
+  return pattern;
+}
+
+/** The repository-relative destination of one delivered file. */
+export function renderPattern(pattern: string, filename: string, values: PatternValues): string {
+  relativeSegments(filename);
+  if (values.sourceDir) relativeSegments(values.sourceDir);
+  relativeSegments(values.locale);
+  let text = pattern;
+  if (!values.sourceDir) text = text.replace(/\{source_dir\}\/?/g, "");
+  return text.replace(PLACEHOLDER, (_, name: string) =>
+    name === "locale" ? values.locale : name === "filename" ? filename : name === "source_dir" ? values.sourceDir : values.sourceName,
+  );
+}
+
+export interface PullOptions {
+  /** The canonical directory everything is written inside. */
+  root: string;
+  pattern: string;
+  values: Omit<PatternValues, "locale">;
+  /** Refuse destinations the protected-path rules name (the git directory, workflows, …). */
+  protect: boolean;
+  /** Canonical destinations already claimed by other files of the same run. */
+  claimed?: Set<string>;
+}
+
+/**
+ * Pull one delivered version into `options.root`: only a released, unexpired version with files.
+ * Every destination is resolved before any byte is written, and its canonical path must be
+ * exactly the path the pattern rendered for this file and language: a symlinked folder or file on
+ * the way that leads anywhere else, inside the root or outside it, is refused. Every file's
+ * checksum is verified before it is written, and a refusal of any file writes none of them.
+ */
+export async function pullDelivery(client: SakytiClient, deliveryId: string, options: PullOptions): Promise<PullResult> {
+  checkPattern(options.pattern);
+  const detail = await client.getDelivery(deliveryId);
+  if (detail.status === "rejected") throw new SakytiUsageError(`Delivery ${detail.id} was rejected; it has no files to pull.`);
+  if (detail.expired) throw new SakytiUsageError(`Delivery ${detail.id} is past its retention period; its files are gone.`);
+  if (detail.files.length === 0) throw new SakytiUsageError(`Delivery ${detail.id} has no downloadable files.`);
+
+  const values: PatternValues = { ...options.values, locale: detail.target_locale };
+  const targets: PullTarget[] = [];
+  const seen = new Set<string>();
+  for (const file of detail.files) {
+    let rel: string;
+    try {
+      rel = renderPattern(options.pattern, file.name, values);
+    } catch (error) {
+      if (error instanceof UnsafePathError) {
+        throw new UnsafePathError(file.name, `the delivered file name is unsafe (${error.reason})`);
+      }
+      throw error;
+    }
+    const plan = await planWrite(options.root, relativeSegments(rel));
+    if (plan.rel !== rel) throw new UnsafePathError(rel, `a symlink on the way redirects ${rel} to ${plan.rel}`);
+    const reason = options.protect ? protectedReason(plan.rel) : null;
+    if (reason) throw new UnsafePathError(plan.rel, reason);
+    if (seen.has(plan.rel) || options.claimed?.has(plan.rel)) {
+      throw new UnsafePathError(plan.rel, "two delivered files would be written to the same path");
+    }
+    seen.add(plan.rel);
+    targets.push({ name: file.name, checksum: file.checksum, plan });
+  }
+
+  const downloaded: { target: PullTarget; bytes: Uint8Array }[] = [];
+  for (const target of targets) {
+    const bytes = await client.deliveryFile(detail.id, target.name);
+    const expected = target.checksum.startsWith("sha256:") ? target.checksum.slice(7) : target.checksum;
+    if (sha256Hex(bytes) !== expected.toLowerCase()) {
+      throw new SakytiUsageError(`The download of ${target.name} does not match its checksum; nothing was written.`);
+    }
+    downloaded.push({ target, bytes });
+  }
+  const written: string[] = [];
+  for (const { target, bytes } of downloaded) {
+    await commitWrite(options.root, target.plan, bytes);
+    written.push(target.plan.rel);
+    options.claimed?.add(target.plan.rel);
+  }
+
+  let report: PullResult["report"] = null;
+  try {
+    const full: DeliveryReport = await client.deliveryReport(detail.id);
+    report = {
+      strings_total: full.strings_total,
+      strings_delivered: full.strings_delivered,
+      words_total: full.words_total,
+      words_clean: full.words_clean,
+      open_questions: full.open_questions,
+      flagged_strings: full.flagged_strings,
+      checks: full.checks.map((c) => ({ code: c.code, ok: c.ok })),
+      has_exceptions: detail.has_exceptions,
+    };
+  } catch (error) {
+    if (!(error instanceof SakytiApiError) || error.status !== 404) throw error;
+  }
+  return {
+    delivery: {
+      id: detail.id,
+      status: detail.status,
+      target_locale: detail.target_locale,
+      version: detail.version,
+      superseded_by_id: detail.superseded_by_id,
+      source_filename: detail.source_filename,
+    },
+    written,
+    report,
+  };
+}

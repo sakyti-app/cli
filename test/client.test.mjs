@@ -1,0 +1,179 @@
+// SakytiClient over real HTTP against the fake /api/v1: which requests are retried, what is
+// sent, and how refusals become typed errors.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { after, before, beforeEach, test } from "node:test";
+
+import { SakytiClient } from "../dist/client.js";
+import { SakytiApiError, SakytiTransportError, SakytiUsageError } from "../dist/errors.js";
+import { USER_AGENT } from "../dist/version.js";
+import { startFake } from "./helpers/fake-sakyti.mjs";
+
+let fake;
+let sleeps;
+let client;
+
+before(async () => {
+  fake = await startFake();
+});
+after(async () => fake.close());
+beforeEach(() => {
+  fake.requests.length = 0;
+  fake.failNext = [];
+  fake.answerConflict = null;
+  sleeps = [];
+  client = new SakytiClient({
+    baseUrl: fake.url,
+    apiKey: fake.key,
+    userAgent: USER_AGENT,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+});
+
+const upload = (overrides = {}) => ({ filename: "ui.json", bytes: new TextEncoder().encode('{"a": "Start"}'), ...overrides });
+
+test("a GET is retried on 503 and honours Retry-After", async () => {
+  fake.failNext = [{ method: "GET", pattern: /whoami$/, status: 503, times: 2, headers: { "retry-after": "3" } }];
+  const me = await client.whoami();
+  assert.equal(me.email, "dev@example.test");
+  assert.equal(fake.sent("GET", /whoami$/).length, 3);
+  assert.deepEqual(sleeps, [3000, 3000]);
+});
+
+test("a GET is retried after a dropped connection", async () => {
+  fake.failNext = [{ method: "GET", pattern: /whoami$/, reset: true, times: 1 }];
+  await client.whoami();
+  assert.equal(fake.sent("GET", /whoami$/).length, 2);
+});
+
+test("transient answers back off exponentially and give up after four attempts", async () => {
+  fake.failNext = [{ method: "GET", pattern: /projects$/, status: 502, times: 9 }];
+  await assert.rejects(client.listProjects(), (error) => error instanceof SakytiApiError && error.status === 502);
+  assert.equal(fake.sent("GET", /projects$/).length, 4);
+  assert.deepEqual(sleeps, [500, 1000, 2000]);
+});
+
+test("a keyed upload whose answer was lost is retried with the same key and makes one upload", async () => {
+  const project = fake.project();
+  fake.failNext = [{ method: "POST", pattern: /uploads$/, status: 502, times: 1, after: true }];
+  const sent = await client.upload(project.id, upload({ idempotencyKey: "up_retry_key_0001" }));
+  const posts = fake.sent("POST", /uploads$/);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts.map((r) => r.headers["idempotency-key"]), ["up_retry_key_0001", "up_retry_key_0001"]);
+  assert.equal(sent.replayed, true);
+  assert.equal([...fake.uploads.values()].filter((u) => u.project_id === project.id).length, 1);
+});
+
+test("an upload without a key is sent once, even on 503", async () => {
+  const project = fake.project();
+  fake.failNext = [{ method: "POST", pattern: /uploads$/, status: 503, times: 1 }];
+  await assert.rejects(client.upload(project.id, upload()), (error) => error.status === 503);
+  assert.equal(fake.sent("POST", /uploads$/).length, 1);
+  assert.deepEqual(sleeps, []);
+});
+
+test("an order whose answer was lost is retried under its start_key and answers the same order", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start the engine.");
+  fake.failNext = [{ method: "POST", pattern: /orders$/, status: 504, times: 1, after: true }];
+  const body = { target_locales: ["fr"], start_key: "st_order_key_0001", quoted_subtotal_minor: 0, quoted_currency: "usd" };
+  const order = await client.startOrder(source.id, body);
+  const posts = fake.sent("POST", /orders$/);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts.map((r) => r.json.start_key), ["st_order_key_0001", "st_order_key_0001"]);
+  assert.equal(order.replayed, true);
+  assert.equal([...fake.orders.values()].filter((o) => o.upload_id === source.id).length, 1);
+});
+
+for (const [name, call, pattern] of [
+  ["a quote", (c, ids) => c.quote(ids.upload, { target_locales: ["fr"] }), /quote$/],
+  ["an answer", (c, ids) => c.answerClarification(ids.question, { option: "person" }), /answer$/],
+  ["Checkout", (c, ids) => c.checkout(ids.order), /checkout$/],
+]) {
+  test(`${name} is never retried`, async () => {
+    const project = fake.project();
+    const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
+    const ids = { upload: source.id, question: fake.question(project.id).id, order: fake.makeOrder(source, ["fr"], "start", 1200, null).id };
+    fake.failNext = [{ method: "POST", pattern, status: 503, times: 1 }];
+    await assert.rejects(call(client, ids), (error) => error instanceof SakytiApiError && error.status === 503);
+    assert.equal(fake.sent("POST", pattern).length, 1);
+  });
+}
+
+test("a dropped connection on an unkeyed POST is not retried", async () => {
+  const project = fake.project();
+  const question = fake.question(project.id);
+  fake.failNext = [{ method: "POST", pattern: /answer$/, reset: true, times: 1 }];
+  await assert.rejects(client.answerClarification(question.id, { option: "person" }), SakytiTransportError);
+  assert.equal(fake.sent("POST", /answer$/).length, 1);
+  assert.equal(question.status, "waiting");
+});
+
+test("refusals keep status, code, params and field, with a hint", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
+  fake.paidLocales = new Set(["fr"]);
+  const changed = await client
+    .startOrder(source.id, { target_locales: ["fr"], start_key: "st_quote_changed_1", quoted_subtotal_minor: 0, quoted_currency: "usd" })
+    .catch((error) => error);
+  fake.paidLocales = new Set();
+  assert.ok(changed instanceof SakytiApiError);
+  assert.equal(changed.status, 409);
+  assert.equal(changed.code, "quote_changed");
+  assert.deepEqual(changed.params, { subtotal_minor: 1200 });
+  assert.match(changed.message, /Quote again/);
+
+  const question = fake.question(project.id);
+  fake.answerConflict = "revision_in_progress";
+  const busy = await client.answerClarification(question.id, { option: "person" }).catch((error) => error);
+  assert.equal(busy.code, "revision_in_progress");
+  assert.match(busy.hint, /Wait until it finishes/);
+
+  fake.answerConflict = null;
+  const invalid = await client.answerClarification(question.id, { option: "nobody" }).catch((error) => error);
+  assert.deepEqual([invalid.status, invalid.code, invalid.field], [422, "select_current_option", "option"]);
+
+  for (const code of ["terms_required", "insufficient_scope", "pending_paid_order_exists", "start_key_conflict", "processing_limit"]) {
+    fake.failNext = [{ method: "GET", pattern: /whoami$/, status: code === "terms_required" || code === "insufficient_scope" ? 403 : 409, times: 1, body: { code, params: {} } }];
+    const error = await client.whoami().catch((e) => e);
+    assert.equal(error.code, code);
+    assert.ok(error.fromApi);
+    assert.doesNotMatch(error.hint, /^Refused\.$/, `${code} has a specific hint`);
+  }
+});
+
+test("a proxy's HTML refusal is reported by status, never quoted", async () => {
+  fake.failNext = [{ method: "GET", pattern: /whoami$/, status: 403, times: 1, raw: "<html><body>Attention Required! secret-ray-id</body></html>" }];
+  const error = await client.whoami().catch((e) => e);
+  assert.equal(error.code, "http_403");
+  assert.equal(error.fromApi, false);
+  assert.doesNotMatch(error.message, /html|secret-ray-id/);
+});
+
+test("every request carries the key and the package's User-Agent", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(USER_AGENT, `sakyti-cli/${pkg.version}`);
+  await client.whoami();
+  const [request] = fake.requests;
+  assert.equal(request.headers.authorization, `Bearer ${fake.key}`);
+  assert.equal(request.headers["user-agent"], `sakyti-cli/${pkg.version}`);
+});
+
+test("an id that is not a UUID is refused before anything is sent", async () => {
+  assert.throws(() => client.getUpload("../whoami"), SakytiUsageError);
+  assert.throws(() => client.getDelivery("00000000-0000-0000-0000-000000000000/../x"), SakytiUsageError);
+  assert.equal(fake.requests.length, 0);
+});
+
+test("the base URL is https, or http only to this machine", () => {
+  const make = (baseUrl) => new SakytiClient({ baseUrl, apiKey: "k", userAgent: "t" });
+  assert.throws(() => make("http://app.sakyti.com"), SakytiUsageError);
+  assert.throws(() => make("https://user:pw@app.sakyti.com"), SakytiUsageError);
+  assert.throws(() => make("https://app.sakyti.com/?next=x"), SakytiUsageError);
+  assert.equal(make("https://app.sakyti.com/").baseUrl, "https://app.sakyti.com");
+  assert.equal(make("http://localhost:8080").baseUrl, "http://localhost:8080");
+  assert.equal(make("http://127.0.0.1:9/").portalProjectUrl("8D4F0E8A-0000-4000-8000-000000000001"), "http://127.0.0.1:9/portal/projects/8d4f0e8a-0000-4000-8000-000000000001");
+});

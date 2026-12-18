@@ -1,0 +1,612 @@
+#!/usr/bin/env node
+/**
+ * The `sakyti` CLI (also the package's `cli` bin, so `npx @sakyti/cli <command>` runs it).
+ *
+ * Exit status: 0 done; 1 refused by the API or by a local check; 2 bad arguments; 3 done in part,
+ * with something that needs the developer (a language not updated, a rejected file, a check or
+ * run still going).
+ */
+
+import { mkdir, readFile, realpath } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+import { SakytiClient } from "./client.js";
+import { resolveCredentials } from "./config.js";
+import { SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import {
+  checkLocale,
+  findManifest,
+  MANIFEST_NAME,
+  readManifestIn,
+  serializeManifest,
+  type FileMapping,
+  type Manifest,
+} from "./manifest.js";
+import { canonicalSource, isInside, protectedReason, toRel, UnsafePathError, writeInside } from "./paths.js";
+import { runMcpServer } from "./server.js";
+import type { ProjectFiles } from "./types.js";
+import { USER_AGENT, VERSION } from "./version.js";
+import {
+  checkPattern,
+  describeQuantities,
+  formatMoney,
+  pullDelivery,
+  pushFile,
+  quantities,
+  sha256Hex,
+  type LocaleResult,
+  type PushResult,
+} from "./workflow.js";
+
+const HELP = `sakyti ${VERSION}: Sakyti localization from the terminal
+
+Usage: sakyti <command> [options]
+
+Commands:
+  whoami                      The API key's workspace, member and scopes
+  init [files...]             Write or refresh .sakyti.json in this repository
+        --project <id> | --create <name> [--source-locale <code>]
+        --target <fr,de>  --out-pattern <pattern>  --map <path>=<lineage_upload_id>
+  push [files...]             Upload changed files and order their localization
+        --target <fr,de>  --mode update|full  --update-mode complete|additions
+        --sample  --rights-attested  --wait-seconds <n>
+  status                      The project's files, languages and update offers
+  orders <order_id...>        Orders and their runs  [--checkout]
+  questions                   Sakyti's questions  [--status open|resolved|all] [--limit <n>]
+  answer <question_id>        Answer a question  --option <text> [--note <text>] | --note <text>
+  pull [delivery_id...]       Download delivered files  [--out <dir>] [--out-pattern <pattern>]
+  mcp                         Run the MCP server on stdio
+
+Options: --json (machine-readable output), --help, --version
+Environment: SAKYTI_API_KEY, SAKYTI_BASE_URL (default https://app.sakyti.com)
+Patterns: {locale}, {filename} (the delivered file's name), {source_dir}, {source_name}
+`;
+
+const DEFAULT_PULL_PATTERN = "sakyti/{locale}/{source_dir}/{filename}";
+
+class Exit extends Error {
+  constructor(readonly status: number) {
+    super(`exit ${status}`);
+  }
+}
+
+interface Io {
+  json: boolean;
+  out: (line: string) => void;
+  err: (line: string) => void;
+}
+
+const OPTIONS = {
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+  project: { type: "string" },
+  create: { type: "string" },
+  "source-locale": { type: "string" },
+  target: { type: "string" },
+  "out-pattern": { type: "string" },
+  map: { type: "string", multiple: true },
+  mode: { type: "string" },
+  "update-mode": { type: "string" },
+  sample: { type: "boolean" },
+  "rights-attested": { type: "boolean" },
+  "wait-seconds": { type: "string" },
+  checkout: { type: "boolean" },
+  status: { type: "string" },
+  limit: { type: "string" },
+  option: { type: "string" },
+  note: { type: "string" },
+  out: { type: "string" },
+} as const;
+
+type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
+
+function usage(message: string): never {
+  throw new SakytiUsageError(message);
+}
+
+function locales(raw: string | undefined): string[] | null {
+  if (raw === undefined) return null;
+  return [...new Set(raw.split(",").map((x) => x.trim()).filter(Boolean))].map(checkLocale);
+}
+
+function seconds(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(raw)) usage(`--wait-seconds takes a whole number; got ${raw}.`);
+  return Number(raw);
+}
+
+async function client(): Promise<SakytiClient> {
+  return new SakytiClient({ ...(await resolveCredentials()), userAgent: USER_AGENT });
+}
+
+interface Repo {
+  root: string;
+  path: string;
+  manifest: Manifest;
+}
+
+/** The repository of the nearest `.sakyti.json`; a symlinked one is refused before any request. */
+async function loadRepo(io: Io): Promise<Repo> {
+  const found = await findManifest(process.cwd());
+  if (!found) usage(`No ${MANIFEST_NAME} here or above. Run \`sakyti init --project <id>\` first.`);
+  const root = await realpath(dirname(found));
+  const parsed = await readManifestIn(root);
+  if (!parsed) usage(`${found} disappeared while it was being read.`);
+  for (const key of parsed.ignored) {
+    if (key === "api_key") io.err(`warning: ${MANIFEST_NAME} holds an api_key; it is ignored. Remove it from the repository and rotate the key.`);
+    else if (key === "base_url") io.err(`warning: ${MANIFEST_NAME} names a base_url; it is ignored (set SAKYTI_BASE_URL instead).`);
+  }
+  return { root, path: join(root, MANIFEST_NAME), manifest: parsed.manifest };
+}
+
+/** Written inside the repository root only, never through a symlink (`paths.writeInside`). */
+async function saveRepo(repo: Repo): Promise<void> {
+  await writeInside(repo.root, MANIFEST_NAME, new TextEncoder().encode(serializeManifest(repo.manifest)));
+}
+
+/**
+ * A command-line file argument, resolved once against the directory the command runs in, as its
+ * canonical repository-relative path: the key it has in `.sakyti.json`.
+ */
+async function argPath(repo: Repo, arg: string): Promise<string> {
+  const source = await canonicalSource(repo.root, resolve(process.cwd(), arg));
+  const reason = protectedReason(source.rel);
+  if (reason) throw new UnsafePathError(source.rel, reason);
+  return source.rel;
+}
+
+/**
+ * The file a repository-relative path names, resolved against the repository root (never the
+ * current directory). Its canonical path must be that same path, so a mapped path that became a
+ * symlink to another file is refused rather than read under the wrong lineage.
+ */
+async function repoFile(repo: Repo, rel: string): Promise<string> {
+  const source = await canonicalSource(repo.root, resolve(repo.root, rel));
+  if (source.rel !== rel) throw new UnsafePathError(rel, `it is a symlink to ${source.rel}`);
+  const reason = protectedReason(source.rel);
+  if (reason) throw new UnsafePathError(source.rel, reason);
+  return source.real;
+}
+
+function lineagePaths(manifest: Manifest): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [path, entry] of Object.entries(manifest.files)) {
+    if (entry.lineage_upload_id) out.set(entry.lineage_upload_id, path);
+  }
+  return out;
+}
+
+// --- commands -------------------------------------------------------------------------------
+
+async function whoami(io: Io): Promise<number> {
+  const me = await (await client()).whoami();
+  if (io.json) {
+    io.out(JSON.stringify(me, null, 2));
+    return 0;
+  }
+  io.out(`${me.email} (${me.role}) in ${me.org_name}`);
+  io.out(`key ${me.key.name} ${me.key.prefix}… scopes: ${me.key.scopes.join(", ")}`);
+  io.out(`projects: ${me.project_ids === null ? "every project of the workspace" : me.project_ids.join(", ") || "none"}`);
+  return 0;
+}
+
+async function init(io: Io, values: Values, files: string[]): Promise<number> {
+  const api = await client();
+  const found = await findManifest(process.cwd());
+  let repo: Repo;
+  if (found) {
+    repo = await loadRepo(io);
+    if (values.project && values.project.toLowerCase() !== repo.manifest.project_id) {
+      usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
+    }
+    if (values.create) usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
+  } else {
+    const root = await realpath(process.cwd());
+    let projectId = values.project;
+    if (values.create) {
+      const created = await api.createProject({
+        name: values.create,
+        kind: "text",
+        source_locale: values["source-locale"] ? checkLocale(values["source-locale"]) : null,
+      });
+      projectId = created.id;
+      io.err(`created project ${created.name} (${created.id})`);
+    }
+    if (!projectId) usage("Pass --project <id> or --create <name>.");
+    repo = {
+      root,
+      path: join(root, MANIFEST_NAME),
+      manifest: { project_id: projectId.toLowerCase(), target_locales: [], out_pattern: null, files: {} },
+    };
+  }
+  const project = await api.getProject(repo.manifest.project_id);
+  repo.manifest.project_id = project.id;
+  const targets = locales(values.target);
+  if (targets) repo.manifest.target_locales = targets;
+  if (values["out-pattern"]) repo.manifest.out_pattern = checkPattern(values["out-pattern"]);
+
+  const added: string[] = [];
+  for (const arg of files) {
+    const rel = await argPath(repo, arg);
+    if (!repo.manifest.files[rel]) {
+      repo.manifest.files[rel] = { lineage_upload_id: null, latest_upload_id: null };
+      added.push(rel);
+    }
+  }
+  const pages = await api.projectFiles(project.id);
+  for (const pair of values.map ?? []) {
+    const [arg, lineage] = pair.split("=");
+    if (!arg || !lineage) usage(`--map takes <path>=<lineage_upload_id>; got ${pair}.`);
+    const rel = await argPath(repo, arg);
+    const source = pages.sources.find((s) => s.lineage_upload_id === lineage.toLowerCase());
+    if (!source) usage(`Project ${project.id} has no source file with lineage ${lineage}.`);
+    repo.manifest.files[rel] = { lineage_upload_id: source.lineage_upload_id, latest_upload_id: source.latest_upload_id };
+  }
+
+  const notes: string[] = [];
+  const mapped = lineagePaths(repo.manifest);
+  for (const [rel, entry] of Object.entries(repo.manifest.files)) {
+    if (entry.lineage_upload_id) {
+      const source = pages.sources.find((s) => s.lineage_upload_id === entry.lineage_upload_id);
+      if (!source) {
+        notes.push(`${rel}: lineage ${entry.lineage_upload_id} is not an accepted source file of this project`);
+      } else if (source.latest_upload_id !== entry.latest_upload_id) {
+        notes.push(`${rel}: latest version is now ${source.latest_upload_id}`);
+        entry.latest_upload_id = source.latest_upload_id;
+      }
+      continue;
+    }
+    // Adopt an uploaded file only on an exact byte match no other path claims.
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(await repoFile(repo, rel));
+    } catch {
+      notes.push(`${rel}: not readable; left unmapped`);
+      continue;
+    }
+    const checksum = `sha256:${sha256Hex(bytes)}`;
+    const matches = pages.sources.filter((s) => s.current.content_checksum === checksum && !mapped.has(s.lineage_upload_id));
+    if (matches.length === 1) {
+      const [match] = matches as [ProjectFiles["sources"][number]];
+      entry.lineage_upload_id = match.lineage_upload_id;
+      entry.latest_upload_id = match.latest_upload_id;
+      mapped.set(match.lineage_upload_id, rel);
+      notes.push(`${rel}: matched uploaded file ${match.filename} (${match.lineage_upload_id}) by content`);
+    } else if (matches.length > 1) {
+      notes.push(`${rel}: ${matches.length} uploaded files have the same content; map it with --map ${rel}=<lineage_upload_id>`);
+    }
+  }
+  await saveRepo(repo);
+  if (io.json) {
+    io.out(JSON.stringify({ manifest: repo.path, project_id: project.id, added, notes, files: repo.manifest.files }, null, 2));
+    return 0;
+  }
+  io.out(`${repo.path}: project ${project.name} (${project.id})`);
+  for (const rel of added) io.out(`  added ${rel}`);
+  for (const note of notes) io.out(`  ${note}`);
+  io.out(`  ${Object.keys(repo.manifest.files).length} file(s) tracked`);
+  return 0;
+}
+
+function localeLine(result: LocaleResult): string {
+  const label = result.locales.join(", ");
+  if (result.action === "skip") return `  ${result.message}`;
+  if (result.error && result.recovery) {
+    const { order_id: orderId, payment_id: paymentId } = result.recovery;
+    return (
+      `  ${label}: ${result.action} order ${orderId} was created${paymentId ? ` (payment ${paymentId})` : ""}, ` +
+      `but ${result.error.status} ${result.error.code} stopped Checkout; it waits for payment. ` +
+      `Open Checkout again with \`sakyti orders ${orderId} --checkout\`, or pay in the portal.`
+    );
+  }
+  if (result.error) return `  ${label}: ${result.action} refused: ${result.error.code}: ${result.error.hint}`;
+  const order = result.order;
+  if (!order) return `  ${label}: nothing ordered`;
+  const amount = formatMoney(order.subtotal_minor, order.currency);
+  const size = result.quote ? describeQuantities(quantities(result.quote)) : "";
+  if (order.requires_payment) {
+    const where = order.checkout_url
+      ? `confirm the card hold in your browser: ${order.checkout_url}`
+      : `pay in the portal, or run \`sakyti orders ${order.id} --checkout\` with a billing key`;
+    return `  ${label}: ${result.action} order ${order.id} awaits payment of ${amount} (${size}); ${where}`;
+  }
+  const runs = order.runs.map((r) => `${r.target_locale ?? "?"} run ${r.id}`).join(", ");
+  return `  ${label}: ${result.action} order ${order.id} ${order.status}, ${amount} (${size})${runs ? `; ${runs}` : ""}`;
+}
+
+function needsAttention(result: PushResult): boolean {
+  if (result.outcome === "refused" || result.outcome === "rejected" || result.outcome === "timeout") return true;
+  return result.results.some((r) => r.error || (r.action === "skip" && r.code !== "up_to_date"));
+}
+
+async function push(io: Io, values: Values, files: string[]): Promise<number> {
+  // Arguments first: a conflict is refused before the mapping is read or anything is sent.
+  const sample = Boolean(values.sample);
+  if (sample && (values.mode === "update" || values["update-mode"] !== undefined)) {
+    usage("--sample cannot be combined with an update (--mode update or --update-mode): a sample is never an update.");
+  }
+  const mode = sample ? "full" : (values.mode ?? "update");
+  if (mode !== "update" && mode !== "full") usage(`--mode is update or full; got ${mode}.`);
+  const updateMode = values["update-mode"] ?? "complete";
+  if (updateMode !== "complete" && updateMode !== "additions") usage(`--update-mode is complete or additions; got ${updateMode}.`);
+  const repo = await loadRepo(io);
+  const api = await client();
+  const targets = locales(values.target) ?? repo.manifest.target_locales;
+  const paths = files.length ? await Promise.all(files.map((arg) => argPath(repo, arg))) : Object.keys(repo.manifest.files).sort();
+  if (!paths.length) usage(`No files to push: list them, or add them with \`sakyti init <files>\`.`);
+
+  const results: PushResult[] = [];
+  for (const rel of [...new Set(paths)]) {
+    const real = await repoFile(repo, rel);
+    const mapping: FileMapping | null = repo.manifest.files[rel] ?? null;
+    const others = new Set(
+      Object.entries(repo.manifest.files)
+        .filter(([path, entry]) => path !== rel && entry.lineage_upload_id)
+        .map(([, entry]) => entry.lineage_upload_id as string),
+    );
+    const result = await pushFile(
+      { client: api, projectId: repo.manifest.project_id, mappedLineages: others },
+      rel,
+      new Uint8Array(await readFile(real)),
+      mapping?.lineage_upload_id ? mapping : null,
+      {
+        locales: targets,
+        mode,
+        updateMode,
+        sample,
+        rightsAttested: Boolean(values["rights-attested"]),
+        glossaryUploadIds: [],
+        referenceUploadIds: [],
+        waitMs: seconds(values["wait-seconds"], 600) * 1000,
+      },
+    );
+    if (result.mapping) {
+      repo.manifest.files[rel] = result.mapping;
+      await saveRepo(repo);
+    }
+    results.push(result);
+    if (!io.json) {
+      const upload = result.upload;
+      const size = upload?.quantity !== null && upload?.quantity !== undefined ? ` (${upload.quantity} ${upload.quantity_unit ?? "units"})` : "";
+      if (result.refusal) io.out(`${rel}: ${result.outcome}: ${result.refusal.message}`);
+      else if (result.outcome === "unchanged") io.out(`${rel}: unchanged since version ${upload?.id}${size}`);
+      else io.out(`${rel}: version ${upload?.id} accepted${size}`);
+      for (const line of result.results) io.out(localeLine(line));
+      if (!result.refusal && !result.results.length && targets.length === 0 && result.outcome !== "unchanged") {
+        io.out("  no target languages: pass --target or set target_locales with `sakyti init --target`");
+      }
+    }
+  }
+  if (io.json) io.out(JSON.stringify({ project_id: repo.manifest.project_id, results }, null, 2));
+  return results.some(needsAttention) ? 3 : 0;
+}
+
+async function status(io: Io): Promise<number> {
+  const repo = await loadRepo(io);
+  const api = await client();
+  const project = await api.getProject(repo.manifest.project_id);
+  const files = await api.projectFiles(project.id);
+  if (io.json) {
+    io.out(JSON.stringify({ project, files }, null, 2));
+    return 0;
+  }
+  const paths = lineagePaths(repo.manifest);
+  io.out(`${project.name} (${project.id}): ${project.lifecycle}; ${api.portalProjectUrl(project.id)}`);
+  for (const source of files.sources) {
+    const path = paths.get(source.lineage_upload_id) ?? `(not in ${MANIFEST_NAME}) ${source.filename}`;
+    io.out(`${path}: ${source.versions} version(s), latest ${source.latest_upload_id}`);
+    for (const language of source.languages) {
+      io.out(`  ${language.target_locale}: ${language.state}${language.delivery_id ? ` (delivery ${language.delivery_id})` : ""}`);
+    }
+  }
+  for (const offer of files.update_offers) {
+    io.out(`update offer: ${offer.filename} ${offer.target_locale} from upload ${offer.upload_id}`);
+  }
+  if (files.checking.length) io.out(`${files.checking.length} upload(s) still being checked`);
+  if (files.refused.length) io.out(`${files.refused.length} upload(s) rejected`);
+  if (project.attention.questions) io.out(`${project.attention.questions} open question(s): run \`sakyti questions\``);
+  return 0;
+}
+
+async function orders(io: Io, values: Values, ids: string[]): Promise<number> {
+  if (!ids.length) usage("Pass one or more order ids.");
+  const api = await client();
+  const shown = [];
+  for (const id of ids) {
+    let order = await api.getOrder(id);
+    if (values.checkout && order.requires_payment) order = await api.checkout(id);
+    shown.push(order);
+    if (io.json) continue;
+    io.out(`order ${order.id}: ${order.status}, ${order.purpose}, ${formatMoney(order.subtotal_minor, order.currency)}, ${order.target_locales.join(", ")}`);
+    if (order.requires_payment) {
+      io.out(order.checkout_url ? `  confirm the card hold in your browser: ${order.checkout_url}` : "  awaits payment: add --checkout for a Checkout link");
+    }
+    for (const run of order.runs) {
+      io.out(`  ${run.target_locale ?? "?"} run ${run.id}: ${run.status}${run.phase ? ` (${run.phase})` : ""}${run.delivery_id ? `, delivery ${run.delivery_id}` : ""}`);
+    }
+  }
+  if (io.json) io.out(JSON.stringify(shown, null, 2));
+  return 0;
+}
+
+async function questions(io: Io, values: Values): Promise<number> {
+  const api = await client();
+  const found = await findManifest(process.cwd());
+  const projectId = values.project ?? (found ? (await loadRepo(io)).manifest.project_id : null);
+  const state = values.status ?? "open";
+  if (state !== "open" && state !== "resolved" && state !== "all") usage(`--status is open, resolved or all; got ${state}.`);
+  const limit = values.limit ? Number(values.limit) : 20;
+  const summaries = await api.listClarifications({ projectId, status: state, limit });
+  const details = [];
+  for (const summary of summaries) details.push(await api.getClarification(summary.id));
+  if (io.json) {
+    io.out(JSON.stringify(details, null, 2));
+    return 0;
+  }
+  if (!details.length) io.out(`No ${state} questions.`);
+  for (const q of details) {
+    io.out(`${q.id} [${q.status}${q.target_locale ? `, ${q.target_locale}` : ""}] ${q.question}`);
+    io.out(`  options: ${q.options.map((o) => (o === q.recommended_option ? `${o} (recommended)` : o)).join(" | ") || "none"}`);
+    for (const row of q.rows) {
+      io.out(`  ${row.client_key ?? row.label ?? "(no key)"}: ${row.excerpt ?? ""}`);
+    }
+    if (q.answered_option || q.answer_note) io.out(`  answered: ${q.answered_option ?? ""}${q.answer_note ? ` (${q.answer_note})` : ""}`);
+  }
+  return 0;
+}
+
+async function answer(io: Io, values: Values, ids: string[]): Promise<number> {
+  const [id] = ids;
+  if (!id || ids.length > 1) usage("Pass exactly one question id.");
+  if (values.option === undefined && values.note === undefined) usage("Pass --option <text>, --note <text>, or both.");
+  const result = await (await client()).answerClarification(id, { option: values.option ?? null, note: values.note ?? null });
+  if (io.json) io.out(JSON.stringify(result, null, 2));
+  else io.out(`${result.question_id}: ${result.status}${result.rework_run_id ? `; rework run ${result.rework_run_id}` : "; kept for the next run"}`);
+  return 0;
+}
+
+async function pull(io: Io, values: Values, ids: string[]): Promise<number> {
+  const api = await client();
+  const written: string[] = [];
+  const pulled = [];
+  if (ids.length) {
+    const outDir = resolve(process.cwd(), values.out ?? ".");
+    await mkdir(outDir, { recursive: true });
+    const root = await realpath(outDir);
+    const claimed = new Set<string>();
+    for (const id of ids) {
+      const result = await pullDelivery(api, id, {
+        root,
+        pattern: values["out-pattern"] ?? "{filename}",
+        values: { sourceDir: "", sourceName: "" },
+        protect: true,
+        claimed,
+      });
+      pulled.push(result);
+      written.push(...result.written.map((rel) => join(root, rel)));
+    }
+  } else {
+    const repo = await loadRepo(io);
+    const pattern = values["out-pattern"] ?? repo.manifest.out_pattern ?? DEFAULT_PULL_PATTERN;
+    let root = repo.root;
+    if (values.out) {
+      const outDir = resolve(process.cwd(), values.out);
+      await mkdir(outDir, { recursive: true });
+      root = await realpath(outDir);
+    }
+    // A delivered file never overwrites a mapped source file.
+    const claimed = new Set(root === repo.root ? Object.keys(repo.manifest.files) : []);
+    const files = await api.projectFiles(repo.manifest.project_id);
+    const paths = lineagePaths(repo.manifest);
+    for (const source of files.sources) {
+      const path = paths.get(source.lineage_upload_id);
+      if (!path) continue;
+      const slash = path.lastIndexOf("/");
+      for (const language of source.languages) {
+        if (!language.delivery_id) continue;
+        const result = await pullDelivery(api, language.delivery_id, {
+          root,
+          pattern,
+          values: { sourceDir: slash < 0 ? "" : path.slice(0, slash), sourceName: path.slice(slash + 1) },
+          protect: true,
+          claimed,
+        });
+        pulled.push(result);
+        written.push(...result.written.map((rel) => (isInside(repo.root, join(root, rel)) ? toRel(repo.root, join(root, rel)) : join(root, rel))));
+      }
+    }
+  }
+  if (io.json) {
+    io.out(JSON.stringify({ written, deliveries: pulled }, null, 2));
+    return 0;
+  }
+  for (const result of pulled) {
+    const d = result.delivery;
+    io.out(`delivery ${d.id} (${d.target_locale}, version ${d.version}${d.superseded_by_id ? `, superseded by ${d.superseded_by_id}` : ""}): ${result.written.length} file(s)`);
+    if (result.report) {
+      const r = result.report;
+      io.out(`  ${r.strings_delivered ?? "?"}/${r.strings_total ?? "?"} strings, ${r.open_questions} open question(s), checks: ${r.checks.map((c) => `${c.code} ${c.ok ? "ok" : "not ok"}`).join(", ")}`);
+    }
+  }
+  for (const path of written) io.out(`wrote ${path}`);
+  if (!pulled.length) io.out("Nothing delivered yet.");
+  return 0;
+}
+
+// --- entry ----------------------------------------------------------------------------------
+
+export async function main(argv: string[], io: Io): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
+  } catch (error) {
+    io.err(`sakyti: ${(error as Error).message}\n\n${HELP}`);
+    return 2;
+  }
+  const { values, positionals } = parsed;
+  io.json = Boolean(values.json);
+  const [command, ...rest] = positionals;
+  if (values.version) {
+    io.out(VERSION);
+    return 0;
+  }
+  if (values.help || !command) {
+    io.out(HELP);
+    return command || values.help ? 0 : 2;
+  }
+  try {
+    switch (command) {
+      case "whoami":
+        return await whoami(io);
+      case "init":
+        return await init(io, values, rest);
+      case "push":
+        return await push(io, values, rest);
+      case "status":
+        return await status(io);
+      case "orders":
+        return await orders(io, values, rest);
+      case "questions":
+        return await questions(io, values);
+      case "answer":
+        return await answer(io, values, rest);
+      case "pull":
+        return await pull(io, values, rest);
+      case "mcp":
+        await runMcpServer();
+        throw new Exit(-1);
+      default:
+        io.err(`sakyti: unknown command ${JSON.stringify(command)}\n\n${HELP}`);
+        return 2;
+    }
+  } catch (error) {
+    if (error instanceof Exit) return error.status;
+    if (error instanceof SakytiApiError || error instanceof SakytiTransportError || error instanceof UnsafePathError) {
+      if (io.json) io.out(JSON.stringify({ error: error instanceof SakytiApiError ? error.toJSON() : { message: error.message } }, null, 2));
+      io.err(`sakyti: ${error.message}`);
+      return 1;
+    }
+    if (error instanceof SakytiUsageError) {
+      io.err(`sakyti: ${error.message}`);
+      return 2;
+    }
+    throw error;
+  }
+}
+
+const io: Io = {
+  json: false,
+  out: (line) => process.stdout.write(`${line}\n`),
+  err: (line) => process.stderr.write(`${line}\n`),
+};
+main(process.argv.slice(2), io).then(
+  (status) => {
+    if (status >= 0) process.exitCode = status;
+  },
+  (error: unknown) => {
+    process.stderr.write(`sakyti: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    process.exitCode = 1;
+  },
+);

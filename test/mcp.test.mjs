@@ -1,0 +1,257 @@
+// `sakyti-mcp` over stdio, driven by the MCP SDK's own client, against the fake /api/v1.
+
+import assert from "node:assert/strict";
+import { readdir, readFile, symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+import { startFake } from "./helpers/fake-sakyti.mjs";
+import { MCP, scratch } from "./helpers/run.mjs";
+
+let fake;
+before(async () => {
+  fake = await startFake();
+});
+after(async () => fake.close());
+beforeEach(() => {
+  fake.requests.length = 0;
+  fake.paidLocales = new Set();
+  fake.answerConflict = null;
+  fake.deliveryNames = null;
+  fake.checkoutFails = false;
+});
+
+async function connect(workspace, env = { SAKYTI_API_KEY: fake.key, SAKYTI_BASE_URL: fake.url }) {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [MCP],
+    cwd: workspace,
+    env: { PATH: process.env.PATH, HOME: workspace, XDG_CONFIG_HOME: join(workspace, ".no-config"), ...env },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "sakyti-test", version: "0" });
+  await client.connect(transport);
+  const call = async (name, args = {}) => {
+    const result = await client.callTool({ name, arguments: args });
+    return { isError: Boolean(result.isError), body: JSON.parse(result.content[0].text) };
+  };
+  return { client, call, close: () => client.close() };
+}
+
+test("the server lists exactly the twelve Sakyti tools and works without a key until one is called", async () => {
+  const workspace = await scratch();
+  const mcp = await connect(workspace, {});
+  try {
+    const { tools } = await mcp.client.listTools();
+    assert.deepEqual(tools.map((t) => t.name).sort(), [
+      "sakyti_answer_clarification",
+      "sakyti_create_project",
+      "sakyti_get_clarifications",
+      "sakyti_list_project_files",
+      "sakyti_list_projects",
+      "sakyti_localize",
+      "sakyti_order_status",
+      "sakyti_pull_delivery",
+      "sakyti_quote",
+      "sakyti_run_status",
+      "sakyti_upload_file",
+      "sakyti_whoami",
+    ]);
+    for (const tool of tools) assert.equal(tool.inputSchema.type, "object", tool.name);
+    const whoami = await mcp.call("sakyti_whoami");
+    assert.equal(whoami.isError, true);
+    assert.match(whoami.body.hint, /No API key/);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("each tool declares what it does to the world; only localize and pull_delivery may destroy", async () => {
+  const mcp = await connect(await scratch(), {});
+  try {
+    const { tools } = await mcp.client.listTools();
+    const read = { readOnlyHint: true, openWorldHint: true };
+    const additive = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+    // A sample order can withdraw a paid offer; a pull can overwrite files of the workspace.
+    const destructive = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+    assert.deepEqual(Object.fromEntries(tools.map((t) => [t.name, t.annotations])), {
+      sakyti_whoami: read,
+      sakyti_list_projects: read,
+      sakyti_create_project: additive,
+      sakyti_list_project_files: read,
+      sakyti_upload_file: additive,
+      sakyti_quote: read,
+      sakyti_localize: destructive,
+      // open_checkout can POST /checkout; repeating it is harmless.
+      sakyti_order_status: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
+      sakyti_run_status: read,
+      sakyti_get_clarifications: read,
+      sakyti_answer_clarification: additive,
+      sakyti_pull_delivery: destructive,
+    });
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("upload, quote and a paid order: checkout_url goes to the developer, retries answer the same order", async () => {
+  const project = fake.project();
+  fake.paidLocales = new Set(["fr"]);
+  fake.checkReads = 2;
+  const workspace = await scratch({ "locales/en/ui.json": '{"start": "Start the engine."}\n' });
+  const mcp = await connect(workspace);
+  try {
+    const uploaded = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "locales/en/ui.json" });
+    assert.equal(uploaded.isError, false, JSON.stringify(uploaded.body));
+    assert.equal(uploaded.body.upload.status, "accepted");
+    assert.equal(uploaded.body.portal_url, `${fake.url}/portal/projects/${project.id}`);
+    const again = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "locales/en/ui.json" });
+    assert.equal(again.body.replayed, true);
+    assert.equal(again.body.upload.id, uploaded.body.upload.id);
+
+    const quote = await mcp.call("sakyti_quote", { upload_id: uploaded.body.upload.id, target_locales: ["fr"] });
+    assert.deepEqual([quote.body.subtotal_minor, quote.body.amount, quote.body.requires_payment], [1200, "$12.00", true]);
+    const args = { upload_id: uploaded.body.upload.id, target_locales: ["fr"], quoted_subtotal_minor: 1200, quoted_currency: "usd" };
+    const order = await mcp.call("sakyti_localize", args);
+    assert.equal(order.body.status, "awaiting_payment");
+    assert.match(order.body.checkout_url, /^https:\/\/checkout\.stripe\.com\//);
+    assert.match(order.body.next_step, /Show the developer checkout_url/);
+    const retried = await mcp.call("sakyti_localize", args);
+    assert.equal(retried.body.order_id, order.body.order_id);
+    assert.equal(retried.body.replayed, true);
+    const keys = fake.sent("POST", /\/orders$/).map((r) => r.json.start_key);
+    assert.equal(new Set(keys).size, 1);
+
+    const status = await mcp.call("sakyti_order_status", { order_id: order.body.order_id, open_checkout: true });
+    assert.match(status.body.checkout_url, /cs_test_again_/);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("a new version's update offers are read after acceptance and ordered per language", async () => {
+  const project = fake.project();
+  const first = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  const series = fake.delivered(first, "fr");
+  const workspace = await scratch({ "ui.json": "Start now.\n" });
+  const mcp = await connect(workspace);
+  try {
+    const uploaded = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "ui.json", supersedes_upload_id: first.id });
+    assert.match(uploaded.body.next_step, /sakyti_list_project_files now/);
+    const files = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+    const [offer] = files.body.update_offers;
+    assert.deepEqual([offer.upload_id, offer.target_locale, offer.delivery_line_id, offer.base_run_id], [uploaded.body.upload.id, "fr", series.seriesId, series.baseRunId]);
+    assert.equal(files.body.sources[0].latest_upload_id, uploaded.body.upload.id);
+    const update = { mode: "complete", delivery_line_id: offer.delivery_line_id, base_run_id: offer.base_run_id };
+    const order = await mcp.call("sakyti_localize", { upload_id: offer.upload_id, target_locales: ["fr"], update, quoted_subtotal_minor: 0, quoted_currency: "usd" });
+    assert.equal(order.isError, false, JSON.stringify(order.body));
+    assert.equal(order.body.purpose, "update");
+    const run = await mcp.call("sakyti_run_status", { run_id: order.body.runs[0].run_id });
+    assert.equal(run.body.status, "succeeded");
+    assert.ok(run.body.delivery_id);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("uploads stay inside the workspace and away from secrets", async () => {
+  const project = fake.project();
+  const outside = await scratch({ "secret.json": "TOP SECRET\n" });
+  const workspace = await scratch({ ".env": "KEY=1\n", ".git/config": "[core]\n", "ui.json": "x\n" });
+  await symlink(join(outside, "secret.json"), join(workspace, "leak.json"));
+  const mcp = await connect(workspace);
+  try {
+    for (const path of ["../secret.json", join(outside, "secret.json"), "leak.json", ".env", ".git/config"]) {
+      const result = await mcp.call("sakyti_upload_file", { project_id: project.id, path });
+      assert.equal(result.isError, true, path);
+      assert.equal(result.body.error.code, "refused_locally", path);
+    }
+    assert.equal(fake.sent("POST", /uploads$/).length, 0);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("clarifications carry evidence rows and guidance; a busy answer says to read again", async () => {
+  const project = fake.project();
+  const q = fake.question(project.id);
+  const workspace = await scratch();
+  const mcp = await connect(workspace);
+  try {
+    const read = await mcp.call("sakyti_get_clarifications", { project_id: project.id });
+    assert.match(read.body.guidance, /search this repository for each row's client_key/);
+    assert.match(read.body.guidance, /wait for their decision/);
+    const [question] = read.body.questions;
+    assert.equal(question.recommended_option, "person");
+    assert.deepEqual(question.rows, [{ client_key: "npc.ask_about_map", excerpt: "Ask {0} about the map.", label: "Dialogue", entry_refs: ["e1"] }]);
+
+    fake.answerConflict = "revision_in_progress";
+    const busy = await mcp.call("sakyti_answer_clarification", { question_id: q.id, option: "person" });
+    assert.equal(busy.isError, true);
+    assert.equal(busy.body.error.code, "revision_in_progress");
+    assert.match(busy.body.next_step, /sakyti_get_clarifications again/);
+
+    fake.answerConflict = null;
+    const answered = await mcp.call("sakyti_answer_clarification", { question_id: q.id, option: "person" });
+    assert.deepEqual([answered.body.status, answered.body.rework_run_id], ["answered", null]);
+    assert.match(answered.body.next_step, /next run/);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("pull writes inside the requested folder and refuses traversal and protected or outside folders", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start the engine.\n");
+  const ok = fake.makeOrder(source, ["fr"], "start", 0, null);
+  fake.finish(ok.runs[0]);
+  fake.deliveryNames = () => ["../../evil.json"];
+  const bad = fake.makeOrder(source, ["de"], "start", 0, null);
+  fake.finish(bad.runs[0]);
+  const outside = await scratch();
+  const workspace = await scratch();
+  await symlink(outside, join(workspace, "away"));
+  const mcp = await connect(workspace);
+  try {
+    const pulled = await mcp.call("sakyti_pull_delivery", { run_id: ok.runs[0].id, out_dir: "i18n", path_pattern: "{locale}/{filename}" });
+    assert.equal(pulled.isError, false, JSON.stringify(pulled.body));
+    assert.deepEqual(pulled.body.written, ["i18n/fr/ui.fr.json"]);
+    assert.equal(await readFile(join(workspace, "i18n/fr/ui.fr.json"), "utf8"), "fr: Start the engine.\n");
+    assert.equal(pulled.body.report.strings_delivered, 2);
+
+    const traversal = await mcp.call("sakyti_pull_delivery", { delivery_id: bad.runs[0].delivery_id, out_dir: "i18n" });
+    assert.equal(traversal.isError, true);
+    assert.match(traversal.body.hint, /unsafe/);
+    for (const out_dir of ["../elsewhere", ".github/workflows", "away", outside]) {
+      const refused = await mcp.call("sakyti_pull_delivery", { delivery_id: ok.runs[0].delivery_id, out_dir });
+      assert.equal(refused.isError, true, out_dir);
+    }
+    assert.deepEqual(await readdir(outside), []);
+    await assert.rejects(readdir(join(workspace, ".github")));
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("a Checkout failing after admission returns the order and payment ids and how to retry", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  fake.paidLocales = new Set(["fr"]);
+  fake.checkoutFails = true;
+  const workspace = await scratch();
+  const mcp = await connect(workspace);
+  try {
+    const result = await mcp.call("sakyti_localize", { upload_id: source.id, target_locales: ["fr"], quoted_subtotal_minor: 1200, quoted_currency: "usd" });
+    assert.equal(result.isError, true);
+    const [order] = [...fake.orders.values()].filter((o) => o.upload_id === source.id);
+    assert.deepEqual(result.body.error.params, { order_id: order.id, payment_id: order.payment_id });
+    assert.match(result.body.next_step, new RegExp(`order ${order.id} exists`));
+    assert.match(result.body.next_step, /sakyti_order_status with open_checkout=true/);
+  } finally {
+    await mcp.close();
+    fake.paidLocales = new Set();
+  }
+});

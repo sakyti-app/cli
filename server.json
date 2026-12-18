@@ -1,0 +1,47 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.sakyti/localize",
+  "title": "Sakyti Localization",
+  "description": "Machine-final game & software localization over MCP with placeholder checks and project memory.",
+  "repository": {
+    "url": "https://github.com/sakyti-app/cli",
+    "source": "github"
+  },
+  "version": "0.1.1",
+  "websiteUrl": "https://sakyti.com/agents",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@sakyti/cli",
+      "version": "0.1.1",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the Sakyti stdio MCP server."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SAKYTI_API_KEY",
+          "description": "Workspace Bearer API key from https://app.sakyti.com (Usage & team -> API keys). New workspaces include 1,500 free English source words (3,000 JA/ZH characters) with no card required.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "SAKYTI_WORKSPACE",
+          "description": "Optional workspace root directory that the MCP server is permitted to read and write within.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "filepath"
+        }
+      ]
+    }
+  ]
+}

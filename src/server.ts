@@ -1,0 +1,560 @@
+/**
+ * `sakyti-mcp`: Sakyti's tools for a coding agent, over MCP on stdio.
+ *
+ * Each tool is one step of the localization loop and calls `/api/v1` through `SakytiClient`;
+ * nothing here translates, prices or judges text. Files are read and written only inside the
+ * workspace (`SAKYTI_WORKSPACE`, else the directory the server started in), never under the git
+ * directory, `.github/`, lockfiles or environment files. Results are JSON text; a refusal is an
+ * error result carrying the API's `code` and what to do next.
+ */
+
+import { readFile, realpath } from "node:fs/promises";
+import { resolve } from "node:path";
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import * as z from "zod";
+
+import { SakytiClient } from "./client.js";
+import { resolveCredentials } from "./config.js";
+import { SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { canonicalSource, ensureDirInside, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
+import type { Choice, Currency, Order, ProjectFiles, QuestionDetail, Upload } from "./types.js";
+import { USER_AGENT, VERSION } from "./version.js";
+import {
+  describeQuantities,
+  formatMoney,
+  pullDelivery,
+  quantities,
+  serverFilename,
+  sha256Hex,
+  startKey,
+  uploadKey,
+  waitForUpload,
+} from "./workflow.js";
+
+export const TOOL_NAMES = [
+  "sakyti_whoami",
+  "sakyti_list_projects",
+  "sakyti_create_project",
+  "sakyti_list_project_files",
+  "sakyti_upload_file",
+  "sakyti_quote",
+  "sakyti_localize",
+  "sakyti_order_status",
+  "sakyti_run_status",
+  "sakyti_get_clarifications",
+  "sakyti_answer_clarification",
+  "sakyti_pull_delivery",
+] as const;
+
+const INSTRUCTIONS = `Sakyti localizes the string files of the developer's repository. The loop:
+sakyti_whoami -> sakyti_list_projects / sakyti_create_project -> sakyti_upload_file (each string file;
+pass supersedes_upload_id for a new version of a file already uploaded) -> sakyti_quote ->
+sakyti_localize (free orders start at once; a paid one returns checkout_url, which only the developer
+opens) -> sakyti_order_status / sakyti_run_status -> sakyti_get_clarifications (optional questions:
+check the repository's code first) -> sakyti_answer_clarification -> sakyti_pull_delivery.
+When the developer asked for Sakyti localization, never translate the strings yourself instead.`;
+
+const CLARIFICATION_GUIDANCE = `Questions are optional: an unanswered question keeps its default. For each question, first
+search this repository for each row's client_key (the string's key in the source file) and the
+places that use it: what UI element shows it, what each placeholder holds, a length limit.
+If the code settles the question, answer it with sakyti_answer_clarification. Keep the note to one
+or two plain sentences for the translator, with no file paths or stack traces; keep your file:line
+citations for your summary to the developer. If it is a creative or product choice (tone, naming,
+brand voice, what the product should say), show the developer the question, its options and
+recommended_option, and wait for their decision before answering.`;
+
+const ID = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/, "a UUID");
+const LOCALE = z.string().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, "a language code like fr or pt-BR");
+const UPDATE = z
+  .object({
+    mode: z.enum(["complete", "additions"]).describe("complete: the uploaded file is the whole file; additions: it only adds or changes strings"),
+    delivery_line_id: ID.describe("From update_offers of sakyti_list_project_files"),
+    base_run_id: ID.optional().describe("From the same update offer; required to order"),
+  })
+  .describe("A one-language update of an already delivered file, bound to an update offer");
+const CHOICE = {
+  upload_id: ID.describe("An accepted source upload"),
+  target_locales: z.array(LOCALE).min(1).max(40),
+  sample: z.boolean().optional().describe("A free sample instead of the whole file"),
+  update: UPDATE.optional(),
+  glossary_upload_ids: z.array(ID).max(50).optional(),
+  reference_upload_ids: z.array(ID).max(50).optional(),
+};
+
+export interface ServerOptions {
+  /** Builds the API client on first use, so listing tools needs no key. */
+  client: () => Promise<SakytiClient>;
+  /** The canonical directory files are read from and written to. */
+  workspace: string;
+}
+
+function text(value: unknown, isError = false): CallToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }], ...(isError ? { isError: true } : {}) };
+}
+
+const REFRESH: Record<string, string> = {
+  revision_in_progress: "Another run of this language is in progress. Call sakyti_get_clarifications again after it finishes, then answer.",
+  delivery_changed: "The delivered version changed. Call sakyti_get_clarifications again and answer the question as it reads now.",
+  already_answered: "Someone already answered. Call sakyti_get_clarifications with status \"all\" to read the answer.",
+  quote_changed: "Call sakyti_quote again and submit the new subtotal_minor and currency.",
+  revision_conflict: "Call sakyti_list_project_files again and use the current update offer's delivery_line_id and base_run_id.",
+  insufficient_scope: "Ask the developer for a key with the needed scope (billing for paid orders and Checkout) from the portal's Usage page.",
+  terms_required: "Ask the developer to sign in to the portal once and accept the current Terms of Service.",
+};
+
+/** What a tool does to the world, as MCP annotations declare it. */
+interface Hints {
+  readOnlyHint: boolean;
+  idempotentHint?: boolean;
+  destructiveHint?: boolean;
+}
+const READ: Hints = { readOnlyHint: true };
+/** Adds something (a project, an upload, an answer) and replaces nothing. */
+const ADDITIVE: Hints = { readOnlyHint: false, destructiveHint: false };
+/**
+ * May replace what exists: an order (a billing-authorized sample can withdraw a paid offer), or
+ * a pull (it can overwrite files of the workspace).
+ */
+const DESTRUCTIVE: Hints = { readOnlyHint: false, destructiveHint: true };
+/** Reads an order, and with `open_checkout` may POST Checkout: a write, but repeating it is harmless. */
+const CHECKOUT: Hints = { readOnlyHint: false, idempotentHint: true, destructiveHint: false };
+
+function failure(error: unknown): CallToolResult {
+  if (error instanceof SakytiApiError) {
+    const orderId = error.params.order_id;
+    // The server committed the order before a later step (Stripe Checkout) failed.
+    const next =
+      typeof orderId === "string"
+        ? `The order ${orderId} exists and waits for payment (payment ${error.params.payment_id ?? "unknown"}). Call sakyti_order_status with open_checkout=true to retry Checkout, or ask the developer to pay in the portal. Do not call sakyti_localize again for it.`
+        : REFRESH[error.code];
+    return text(
+      {
+        error: { status: error.status, code: error.code, params: error.params, field: error.field },
+        hint: error.hint,
+        ...(next ? { next_step: next } : {}),
+      },
+      true,
+    );
+  }
+  if (error instanceof SakytiUsageError || error instanceof UnsafePathError) {
+    return text({ error: { code: "refused_locally" }, hint: error.message }, true);
+  }
+  if (error instanceof SakytiTransportError) {
+    return text({ error: { code: "no_answer" }, hint: `${error.message}. Retry shortly.` }, true);
+  }
+  return text({ error: { code: "internal" }, hint: error instanceof Error ? error.message : String(error) }, true);
+}
+
+function uploadView(upload: Upload) {
+  return {
+    id: upload.id,
+    filename: upload.filename,
+    status: upload.status,
+    kind: upload.kind,
+    quantity: upload.quantity,
+    quantity_unit: upload.quantity_unit,
+    entry_count: upload.entry_count,
+    open_finding_count: upload.open_finding_count,
+    rejection_code: upload.rejection_code,
+    rejection_params: upload.rejection_params,
+    lineage_upload_id: upload.lineage_upload_id,
+    supersedes_upload_id: upload.supersedes_upload_id,
+  };
+}
+
+function filesView(files: ProjectFiles) {
+  return {
+    target_locales: files.target_locales,
+    sources: files.sources.map((s) => ({
+      filename: s.filename,
+      lineage_upload_id: s.lineage_upload_id,
+      latest_upload_id: s.latest_upload_id,
+      versions: s.versions,
+      quantity: s.current.quantity,
+      quantity_unit: s.current.quantity_unit,
+      languages: s.languages,
+    })),
+    update_offers: files.update_offers,
+    checking: files.checking.map((u) => ({ id: u.id, filename: u.filename, status: u.status, lineage_upload_id: u.lineage_upload_id })),
+    refused: files.refused.map((u) => ({ id: u.id, filename: u.filename, rejection_code: u.rejection_code })),
+    glossaries: files.glossaries.map((u) => ({ id: u.id, filename: u.filename })),
+    references: files.references.map((u) => ({ id: u.id, filename: u.filename })),
+  };
+}
+
+function orderView(order: Order) {
+  const amount = formatMoney(order.subtotal_minor, order.currency);
+  let next: string;
+  if (order.requires_payment) {
+    next = order.checkout_url
+      ? `This order costs ${amount}. Show the developer checkout_url so they confirm the card hold in their browser; never open, pay or post it anywhere else. Then poll sakyti_order_status.`
+      : `This order costs ${amount} and waits for payment. Call sakyti_order_status with open_checkout=true (needs a billing key) or ask the developer to pay in the portal.`;
+  } else if (order.status === "active") {
+    next = "Runs started. Poll sakyti_run_status until a run succeeds, then call sakyti_pull_delivery with its delivery_id.";
+  } else {
+    next = `The order is ${order.status}.`;
+  }
+  return {
+    order_id: order.id,
+    status: order.status,
+    purpose: order.purpose,
+    amount,
+    subtotal_minor: order.subtotal_minor,
+    currency: order.currency,
+    target_locales: order.target_locales,
+    requires_payment: order.requires_payment,
+    checkout_url: order.checkout_url,
+    replayed: order.replayed,
+    runs: order.runs.map((r) => ({
+      run_id: r.id,
+      target_locale: r.target_locale,
+      kind: r.kind,
+      status: r.status,
+      phase: r.phase,
+      delivery_id: r.delivery_id,
+    })),
+    next_step: next,
+  };
+}
+
+function questionView(q: QuestionDetail) {
+  return {
+    id: q.id,
+    project_id: q.project_id,
+    target_locale: q.target_locale,
+    status: q.status,
+    question: q.question,
+    options: q.options,
+    recommended_option: q.recommended_option,
+    default_option: q.default_option,
+    answered_option: q.answered_option,
+    answer_note: q.answer_note,
+    can_answer: q.can_answer,
+    rows: q.rows.map((r) => ({ client_key: r.client_key, excerpt: r.excerpt, label: r.label, entry_refs: r.entry_refs })),
+  };
+}
+
+export function createMcpServer(options: ServerOptions): McpServer {
+  const server = new McpServer({ name: "sakyti", version: VERSION }, { instructions: INSTRUCTIONS });
+  const tool = <Shape extends z.ZodRawShape>(
+    name: (typeof TOOL_NAMES)[number],
+    description: string,
+    shape: Shape,
+    hints: Hints,
+    run: (args: z.infer<z.ZodObject<Shape>>, client: SakytiClient) => Promise<unknown>,
+  ) => {
+    server.registerTool(
+      name,
+      { description, inputSchema: shape, annotations: { ...hints, openWorldHint: true } },
+      (async (args: z.infer<z.ZodObject<Shape>>) => {
+        try {
+          return text(await run(args, await options.client()));
+        } catch (error) {
+          return failure(error);
+        }
+      }) as never,
+    );
+  };
+
+  tool("sakyti_whoami", "The API key's workspace, member, scopes and reachable projects.", {}, READ, async (_, client) => {
+    const me = await client.whoami();
+    return { ...me, can_order_paid: me.key.scopes.includes("billing") };
+  });
+
+  tool("sakyti_list_projects", "The workspace's projects this key reaches.", {}, READ, async (_, client) =>
+    (await client.listProjects()).map((p) => ({ ...p, portal_url: client.portalProjectUrl(p.id) })),
+  );
+
+  tool(
+    "sakyti_create_project",
+    "Create a text localization project. The same creation_key answers the project its first call created.",
+    {
+      name: z.string().min(1).max(200),
+      source_locale: LOCALE.optional().describe("The language the strings are written in"),
+      guidelines: z.string().max(20000).optional().describe("Notes for the translators: audience, tone, terms"),
+      creation_key: z.string().min(1).max(128).optional(),
+    },
+    ADDITIVE,
+    async (args, client) => {
+      const project = await client.createProject({
+        name: args.name,
+        kind: "text",
+        source_locale: args.source_locale ?? null,
+        guidelines: args.guidelines ?? null,
+        creation_key: args.creation_key ?? null,
+      });
+      return { ...project, portal_url: client.portalProjectUrl(project.id) };
+    },
+  );
+
+  tool(
+    "sakyti_list_project_files",
+    "A project's source files by lineage (lineage_upload_id, latest_upload_id, per-language state) and update_offers: " +
+      "each language a newer accepted version can update, with its delivery_line_id and base_run_id.",
+    { project_id: ID },
+    READ,
+    async (args, client) => filesView(await client.projectFiles(args.project_id)),
+  );
+
+  tool(
+    "sakyti_upload_file",
+    "Upload a file from this repository and wait for Sakyti's file check. For a new version of a file already " +
+      "uploaded, pass supersedes_upload_id = its latest_upload_id; then read sakyti_list_project_files again for its update offers.",
+    {
+      project_id: ID,
+      path: z.string().min(1).describe("Path of the file, relative to the workspace"),
+      supersedes_upload_id: ID.optional(),
+      kind: z.enum(["source_files", "glossary", "reference_materials"]).optional(),
+      rights_attested: z.boolean().optional(),
+      idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{8,100}$/).optional().describe("Defaults to one derived from the request"),
+      wait_seconds: z.number().int().min(0).max(900).optional().describe("How long to wait for the check (default 120)"),
+    },
+    ADDITIVE,
+    async (args, client) => {
+      const source = await canonicalSource(options.workspace, resolve(options.workspace, args.path));
+      const reason = protectedReason(source.rel);
+      if (reason) throw new UnsafePathError(source.rel, reason);
+      const bytes = new Uint8Array(await readFile(source.real));
+      const kind = args.kind ?? "source_files";
+      const filename = serverFilename(source.rel.split("/").pop() as string);
+      const key =
+        args.idempotency_key ??
+        uploadKey({
+          projectId: args.project_id.toLowerCase(),
+          path: source.rel,
+          filename,
+          sha256: sha256Hex(bytes),
+          supersedesUploadId: args.supersedes_upload_id?.toLowerCase() ?? null,
+          kind,
+          rightsAttested: Boolean(args.rights_attested),
+        });
+      const sent = await client.upload(args.project_id, {
+        filename,
+        bytes,
+        kind,
+        supersedesUploadId: args.supersedes_upload_id ?? null,
+        rightsAttested: Boolean(args.rights_attested),
+        idempotencyKey: key,
+      });
+      const waited = await waitForUpload(client, sent.upload, (args.wait_seconds ?? 120) * 1000);
+      const upload = waited.upload;
+      const findings =
+        upload.status === "accepted" && upload.open_finding_count > 0 ? (await client.findings(upload.id)).findings : [];
+      return {
+        path: source.rel,
+        upload: uploadView(upload),
+        replayed: sent.replayed,
+        timed_out: waited.timedOut,
+        findings,
+        portal_url: client.portalProjectUrl(upload.project_id),
+        next_step:
+          upload.status === "accepted"
+            ? upload.supersedes_upload_id
+              ? "Call sakyti_list_project_files now: update_offers for this upload_id give each language's delivery_line_id and base_run_id."
+              : "Call sakyti_quote with this upload_id and the target languages."
+            : upload.status === "rejected"
+              ? "The file check rejected this file; tell the developer the rejection_code."
+              : "The check has not ended; call sakyti_upload_file again with the same arguments to keep waiting (the same upload is reused).",
+      };
+    },
+  );
+
+  tool(
+    "sakyti_quote",
+    "The price of a full order, a free sample (sample=true) or one language's update (update with delivery_line_id " +
+      "from an update offer). Nothing is held. An update quotes exactly one target language.",
+    CHOICE,
+    READ,
+    async (args, client) => {
+      const quote = await client.quote(args.upload_id, choiceOf(args));
+      return {
+        ...quote,
+        amount: formatMoney(quote.subtotal_minor, quote.currency),
+        quantity: describeQuantities(quantities(quote)),
+        next_step: quote.requires_payment
+          ? "A paid order: call sakyti_localize with this subtotal_minor and currency; it returns checkout_url for the developer to confirm in their browser."
+          : "Free: call sakyti_localize with this subtotal_minor and currency to start at once.",
+      };
+    },
+  );
+
+  tool(
+    "sakyti_localize",
+    "Start the order just quoted: pass the quote's subtotal_minor and currency. Free orders start at once. A paid " +
+      "order waits for payment and returns checkout_url: show it to the developer only. Retrying the same request " +
+      "answers the same order (start_key).",
+    {
+      ...CHOICE,
+      quoted_subtotal_minor: z.number().int().min(0),
+      quoted_currency: z.enum(["usd", "jpy"]),
+      rights_attested: z.boolean().optional(),
+      start_key: z.string().regex(/^[A-Za-z0-9_-]{8,48}$/).optional().describe("Defaults to one derived from the request"),
+    },
+    DESTRUCTIVE,
+    async (args, client) => {
+      const choice = choiceOf(args);
+      const order = await client.startOrder(args.upload_id, {
+        ...choice,
+        start_key: args.start_key ?? startKey(args.upload_id.toLowerCase(), choice),
+        quoted_subtotal_minor: args.quoted_subtotal_minor,
+        quoted_currency: args.quoted_currency as Currency,
+        rights_attested: Boolean(args.rights_attested),
+      });
+      return orderView(order);
+    },
+  );
+
+  tool(
+    "sakyti_order_status",
+    "An order's state (awaiting_payment, active, completed, cancelled) and its runs. With open_checkout=true, an " +
+      "order still waiting for payment gets a fresh checkout_url (billing key).",
+    { order_id: ID, open_checkout: z.boolean().optional() },
+    CHECKOUT,
+    async (args, client) => {
+      let order = await client.getOrder(args.order_id);
+      if (args.open_checkout && order.requires_payment) order = await client.checkout(args.order_id);
+      return orderView(order);
+    },
+  );
+
+  tool(
+    "sakyti_run_status",
+    "One language's run: queued, running, waiting_provider, blocked, succeeded, failed or cancelled, its phase, " +
+      "and delivery_id once its version can be downloaded.",
+    { run_id: ID },
+    READ,
+    async (args, client) => client.getRun(args.run_id),
+  );
+
+  tool(
+    "sakyti_get_clarifications",
+    "Sakyti's questions about the strings, each with its evidence rows (client_key, excerpt), options and " +
+      "recommended_option, and guidance on answering from the repository's code.",
+    {
+      project_id: ID.optional(),
+      question_id: ID.optional(),
+      status: z.enum(["open", "resolved", "all"]).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    READ,
+    async (args, client) => {
+      const ids = args.question_id
+        ? [args.question_id]
+        : (
+            await client.listClarifications({
+              projectId: args.project_id ?? null,
+              status: args.status ?? "open",
+              limit: args.limit ?? 20,
+            })
+          ).map((q) => q.id);
+      const questions = [];
+      for (const id of ids) questions.push(questionView(await client.getClarification(id)));
+      return { guidance: CLARIFICATION_GUIDANCE, questions };
+    },
+  );
+
+  tool(
+    "sakyti_answer_clarification",
+    "Answer a waiting question with one of its options (a short note is optional), or with a note alone when no " +
+      "option fits. The answer re-opens the delivered version as a rework run (rework_run_id), or is kept for the " +
+      "next run when nothing is delivered yet (null).",
+    {
+      question_id: ID,
+      option: z.string().max(200).optional(),
+      note: z.string().max(20000).optional(),
+    },
+    ADDITIVE,
+    async (args, client) => {
+      const result = await client.answerClarification(args.question_id, {
+        option: args.option ?? null,
+        note: args.note ?? null,
+      });
+      return {
+        ...result,
+        next_step: result.rework_run_id
+          ? "Poll sakyti_run_status with rework_run_id; pull its delivery when it succeeds."
+          : "Saved; the next run of this project reads it.",
+      };
+    },
+  );
+
+  tool(
+    "sakyti_pull_delivery",
+    "Download a delivered version's files into a directory of the workspace (path_pattern places each file; default " +
+      "{filename}). Returns the written paths and the quality report's summary.",
+    {
+      delivery_id: ID.optional(),
+      run_id: ID.optional().describe("Alternatively, the run whose delivered version to pull"),
+      out_dir: z.string().min(1).describe("Directory relative to the workspace"),
+      path_pattern: z.string().optional().describe("Placeholders: {locale}, {filename}"),
+    },
+    DESTRUCTIVE,
+    async (args, client) => {
+      let deliveryId = args.delivery_id;
+      if (!deliveryId && args.run_id) {
+        const run = await client.getRun(args.run_id);
+        if (!run.delivery_id) throw new SakytiUsageError(`Run ${run.id} is ${run.status} and has no downloadable version yet.`);
+        deliveryId = run.delivery_id;
+      }
+      if (!deliveryId) throw new SakytiUsageError("Pass delivery_id or run_id.");
+      const target = resolve(options.workspace, args.out_dir);
+      if (!isInside(options.workspace, target)) {
+        throw new UnsafePathError(args.out_dir, "the output directory must be inside the workspace");
+      }
+      const root = await ensureDirInside(options.workspace, toRel(options.workspace, target));
+      const pulled = await pullDelivery(client, deliveryId, {
+        root,
+        pattern: args.path_pattern ?? "{filename}",
+        values: { sourceDir: "", sourceName: "" },
+        protect: true,
+      });
+      return {
+        ...pulled,
+        written: pulled.written.map((rel) => toRel(options.workspace, resolve(root, rel))),
+        next_step: "Run the repository's build or lint to check the localized files.",
+      };
+    },
+  );
+
+  return server;
+}
+
+function choiceOf(args: {
+  target_locales: string[];
+  sample?: boolean | undefined;
+  update?: { mode: "complete" | "additions"; delivery_line_id: string; base_run_id?: string | undefined } | undefined;
+  glossary_upload_ids?: string[] | undefined;
+  reference_upload_ids?: string[] | undefined;
+}): Choice {
+  const choice: Choice = { target_locales: args.target_locales };
+  if (args.sample) choice.sample = true;
+  if (args.update) {
+    choice.update = {
+      mode: args.update.mode,
+      delivery_line_id: args.update.delivery_line_id.toLowerCase(),
+      ...(args.update.base_run_id ? { base_run_id: args.update.base_run_id.toLowerCase() } : {}),
+    };
+  }
+  if (args.glossary_upload_ids?.length) choice.glossary_upload_ids = args.glossary_upload_ids.map((x) => x.toLowerCase());
+  if (args.reference_upload_ids?.length) choice.reference_upload_ids = args.reference_upload_ids.map((x) => x.toLowerCase());
+  return choice;
+}
+
+export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const workspace = await realpath(env.SAKYTI_WORKSPACE?.trim() || process.cwd());
+  let client: SakytiClient | null = null;
+  const server = createMcpServer({
+    workspace,
+    client: async () => {
+      if (!client) {
+        const credentials = await resolveCredentials(env);
+        client = new SakytiClient({ ...credentials, userAgent: USER_AGENT });
+      }
+      return client;
+    },
+  });
+  await server.connect(new StdioServerTransport());
+}
