@@ -6,7 +6,7 @@
   "homepage": "https://sakyti.com/agents",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sakyti-app/cli.git"
+    "url": "git+https://github.com/sakyti-app/cli.git"
   },
   "bugs": {
     "url": "https://github.com/sakyti-app/cli/issues"
