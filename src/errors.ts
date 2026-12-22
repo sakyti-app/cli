@@ -23,14 +23,27 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
     field
       ? `Nothing with that ${field} is reachable with this key.`
       : "Not found, or not reachable with this key (another workspace, or a project outside the key's grants).",
-  quote_changed: (params) =>
-    `The price changed since the quote${params.subtotal_minor !== undefined ? ` (now ${params.subtotal_minor} in minor units)` : ""}. ` +
-    "Quote again and submit the new amount.",
-  pending_paid_order_exists: () =>
-    "A paid order for this file and language is waiting for payment, and a free sample would " +
-    "withdraw it. Settle or cancel it in the portal, or use a key with the `billing` scope.",
+  quote_changed: () =>
+    "The offer changed since the quote (price, free balance or what can be started). Quote again " +
+    "and start a candidate of the new quote.",
+  payment_pending: () =>
+    "A paid order for this file and language is waiting for payment. Pay for it or cancel it in " +
+    "the portal first; an unattended client never replaces it.",
+  sample_unavailable: (params) =>
+    `No free sample is available for this order${params.reason ? ` (${params.reason})` : ""}. Order the full file instead.`,
+  offer_mismatch: (params) =>
+    `The quote offers no candidate for this action${params.kind ? ` (it is ${params.kind})` : ""}. Quote again.`,
+  sample_in_flight: () => "A free sample of this file and language is still running. Wait for it to finish.",
+  busy: () => "This file and language already have an order in progress. Wait until it finishes.",
+  no_work: () => "This version adds or changes no text, so there is nothing to update.",
+  quota_changed: () => "The free allowance changed since the quote. Quote again.",
+  country_conflict: (params) =>
+    `The workspace's country or region is already ${params.country ?? "set"}. Quote again.`,
+  invalid_country: () =>
+    "A paid order needs the workspace's country or region. Save it on the portal's Usage page.",
   start_key_conflict: () =>
-    "This start_key was already used for a different order request. Use another start_key.",
+    "This start_key was already used for a different order request: an earlier run probably " +
+    "ordered this already. Check the project's orders, or use another start_key.",
   revision_in_progress: () =>
     "Another run of this language is in progress. Wait until it finishes, read the question " +
     "again, then answer.",
@@ -49,8 +62,6 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   revision_conflict: () =>
     "The update's base is no longer the current delivered version. Read the project's files " +
     "again for the current update offer.",
-  update_active: () => "An update of this language is already running. Wait until it finishes.",
-  sample_update_mixed: () => "A sample cannot be an update.",
   update_single_locale: () => "An update covers exactly one target language per request.",
   invalid_request: (_, field) => `The request was refused as invalid${field ? ` (field: ${field})` : ""}.`,
   empty_file: () => "The file is empty.",
@@ -147,6 +158,11 @@ function parseErrorBody(
   }
   const field = typeof record.field === "string" ? record.field : null;
   return { code: record.code, params, field };
+}
+
+/** The hint for a refusal code the client decided itself (an offer it will not take). */
+export function hintOf(code: string, params: Params): string {
+  return baseHint(409, code, params, null, true);
 }
 
 function hintFor(status: number, code: string, params: Params, field: string | null, fromApi: boolean): string {

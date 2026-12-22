@@ -7,8 +7,9 @@
  * run still going).
  */
 
-import { mkdir, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { SakytiClient } from "./client.js";
@@ -48,6 +49,9 @@ Commands:
   init [files...]             Write or refresh .sakyti.json in this repository
         --project <id> | --create <name> [--source-locale <code>]
         --target <fr,de>  --out-pattern <pattern>  --map <path>=<lineage_upload_id>
+  verify <source> [target] --target-locale ja [--source-locale en]
+        --agent | --mechanical-only (default in CI)  --fail-on certain|any|none
+        --key-column NAME --source-column NAME --target-column NAME
   push [files...]             Upload changed files and order their localization
         --target <fr,de>  --mode update|full  --update-mode complete|additions
         --sample  --rights-attested  --wait-seconds <n>
@@ -84,6 +88,13 @@ const OPTIONS = {
   project: { type: "string" },
   create: { type: "string" },
   "source-locale": { type: "string" },
+  "target-locale": { type: "string" },
+  "source-column": { type: "string" },
+  "target-column": { type: "string" },
+  "key-column": { type: "string" },
+  "mechanical-only": { type: "boolean" },
+  agent: { type: "boolean" },
+  "fail-on": { type: "string" },
   target: { type: "string" },
   "out-pattern": { type: "string" },
   map: { type: "string", multiple: true },
@@ -150,7 +161,7 @@ async function saveRepo(repo: Repo): Promise<void> {
  * A command-line file argument, resolved once against the directory the command runs in, as its
  * canonical repository-relative path: the key it has in `.sakyti.json`.
  */
-async function argPath(repo: Repo, arg: string): Promise<string> {
+async function argPath(repo: Pick<Repo, "root">, arg: string): Promise<string> {
   const source = await canonicalSource(repo.root, resolve(process.cwd(), arg));
   const reason = protectedReason(source.rel);
   if (reason) throw new UnsafePathError(source.rel, reason);
@@ -192,7 +203,75 @@ async function whoami(io: Io): Promise<number> {
   return 0;
 }
 
+async function verify(io: Io, values: Values, files: string[]): Promise<number> {
+  if (!files.length || files.length > 2 || !values["target-locale"]) {
+    usage("verify requires a source, an optional target and --target-locale.");
+  }
+  const waitMs = seconds(values["wait-seconds"], 600) * 1000;
+  const fail = values["fail-on"] ?? "certain";
+  if (!["certain", "any", "none"].includes(fail)) usage("--fail-on takes certain, any or none.");
+  if (values.agent && values["mechanical-only"]) usage("Choose one audit mode.");
+  const agent = Boolean(values.agent || (!values["mechanical-only"] && !process.env.CI));
+  const fields = {
+    source_locale: checkLocale(values["source-locale"] ?? "en"),
+    target_locale: checkLocale(values["target-locale"]),
+    source_column: values["source-column"],
+    target_column: values["target-column"],
+    key_column: values["key-column"],
+  };
+  const uploads: File[] = [];
+  let room = 256 * 1024;
+  for (const name of files) {
+    const info = await stat(name).catch(() => null);
+    if (!info?.isFile()) usage(`Cannot read ${name} as a file.`);
+    if (info.size > room) usage("Verify accepts at most 256 KiB per audit.");
+    const bytes = await readFile(name);
+    room -= bytes.length;
+    uploads.push(new File([bytes], basename(name)));
+  }
+  const api = await client();
+  const submit = (useAgent: boolean) => api.verify(() => {
+    const form = new FormData();
+    uploads.forEach((file, i) => form.append(i ? "target" : "source", file));
+    for (const [key, value] of Object.entries(fields)) if (value) form.append(key, value);
+    form.append("agent", String(useAgent));
+    return form;
+  }, randomUUID());
+  let quota = false;
+  let report = await submit(agent).catch((error: unknown) => {
+    if (!agent || !(error instanceof SakytiApiError) || error.status !== 429) throw error;
+    quota = true;
+    io.err(`sakyti: ${error.code}. Showing mechanical results.`);
+    return submit(false);
+  });
+  const deadline = Date.now() + waitMs;
+  while (report.status === "queued" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    report = await api.verifyStatus(report.audit_id);
+  }
+  if (io.json) io.out(JSON.stringify(report, null, 2));
+  else {
+    const { coverage, fix_offer: offer } = report;
+    io.out(`${report.flagged_entries} of ${coverage.entries_total} strings flagged. Agent read ${coverage.agent_entries_read}.`);
+    if (coverage.agent_stop) io.out(coverage.agent_stop);
+    for (const [kind, count] of Object.entries({ ...report.counts.certain, ...report.counts.judged })) {
+      io.out(`${kind} ${count}`);
+    }
+    for (const item of report.top) io.out(`${item.rank}. ${item.kind} ${JSON.stringify(item.key)} ${JSON.stringify(item.target)}`);
+    io.out(`Estimated fix for ${offer.strings} ${offer.strings === 1 ? "string" : "strings"} · ${formatMoney(offer.price_minor, offer.currency)}`);
+  }
+  if (report.status === "queued") io.err(`Audit ${report.audit_id} is still queued. Repeat verify to resume.`);
+  if (quota || report.status === "queued") return 3;
+  if (fail === "none") return 0;
+  return Object.values(report.counts.certain).some(Boolean) || (fail === "any" && report.flagged_entries > 0) ? 1 : 0;
+}
+
 async function init(io: Io, values: Values, files: string[]): Promise<number> {
+  // Every argument is checked before `--create` makes a project, so a refused command leaves none behind.
+  const targets = locales(values.target);
+  const outPattern = values["out-pattern"] ? checkPattern(values["out-pattern"]) : null;
+  const sourceLocale = values["source-locale"] ? checkLocale(values["source-locale"]) : null;
+  if (values.create && values.map) usage("--map names files of an existing project; it cannot be combined with --create.");
   const api = await client();
   const found = await findManifest(process.cwd());
   let repo: Repo;
@@ -205,11 +284,12 @@ async function init(io: Io, values: Values, files: string[]): Promise<number> {
   } else {
     const root = await realpath(process.cwd());
     let projectId = values.project;
+    for (const arg of files) await argPath({ root }, arg);
     if (values.create) {
       const created = await api.createProject({
         name: values.create,
         kind: "text",
-        source_locale: values["source-locale"] ? checkLocale(values["source-locale"]) : null,
+        source_locale: sourceLocale,
       });
       projectId = created.id;
       io.err(`created project ${created.name} (${created.id})`);
@@ -223,9 +303,8 @@ async function init(io: Io, values: Values, files: string[]): Promise<number> {
   }
   const project = await api.getProject(repo.manifest.project_id);
   repo.manifest.project_id = project.id;
-  const targets = locales(values.target);
   if (targets) repo.manifest.target_locales = targets;
-  if (values["out-pattern"]) repo.manifest.out_pattern = checkPattern(values["out-pattern"]);
+  if (outPattern) repo.manifest.out_pattern = outPattern;
 
   const added: string[] = [];
   for (const arg of files) {
@@ -305,7 +384,7 @@ function localeLine(result: LocaleResult): string {
   const order = result.order;
   if (!order) return `  ${label}: nothing ordered`;
   const amount = formatMoney(order.subtotal_minor, order.currency);
-  const size = result.quote ? describeQuantities(quantities(result.quote)) : "";
+  const size = result.candidate ? describeQuantities(quantities(result.candidate)) : "";
   if (order.requires_payment) {
     const where = order.checkout_url
       ? `confirm the card hold in your browser: ${order.checkout_url}`
@@ -562,6 +641,8 @@ export async function main(argv: string[], io: Io): Promise<number> {
         return await whoami(io);
       case "init":
         return await init(io, values, rest);
+      case "verify":
+        return await verify(io, values, rest);
       case "push":
         return await push(io, values, rest);
       case "status":

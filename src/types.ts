@@ -14,7 +14,14 @@ export type RunState =
 export type OrderState = "draft" | "awaiting_payment" | "active" | "completed" | "cancelled";
 export type UploadKind = "source_files" | "glossary" | "reference_materials";
 export type UpdateMode = "complete" | "additions";
-export type FileState = "in_progress" | "delivered" | "sample_delivered" | "ended" | "not_started";
+export type FileState =
+  | "awaiting_payment"
+  | "payment_pending"
+  | "in_progress"
+  | "delivered"
+  | "sample_delivered"
+  | "ended"
+  | "not_started";
 export type Currency = "usd" | "jpy";
 export type Scalar = string | number;
 
@@ -117,28 +124,84 @@ export interface Findings {
   findings: Finding[];
 }
 
-export interface PriceLine {
+export interface LinePrice {
   target_locale: string;
-  unit: string;
+  /** In-scope work before reuse: reused + free + billable_quantity. */
   quantity: number;
+  reused: number;
+  free: number;
   billable_quantity: number;
   unit_price_minor: number;
+  rank: number | null;
   price_minor: number;
 }
 
-export interface Quote {
-  currency: string;
+export interface Price {
+  currency: Currency;
+  lines: LinePrice[];
+  /** The shared free draw, counted once: text in units (a word is two), manga in pages. */
+  reserve: number;
+  minimum_adjustment_minor: number;
   subtotal_minor: number;
-  requires_payment: boolean;
-  free_reserved: number;
-  available: number | null;
-  lines: PriceLine[];
-  update_mode: UpdateMode | null;
-  series_line_id: string | null;
-  base_run_id: string | null;
-  sample_entry_count: number | null;
-  selected_pages: number[];
 }
+
+export type Scope =
+  | { kind: "text"; unit: "source_word" | "source_character"; entries: number; total_entries: number; source_quantity: number }
+  | { kind: "manga"; total_pages: number; pages: number[] };
+
+interface CandidateBase {
+  quote_id: string;
+  scope: Scope;
+  price: Price;
+}
+export interface SampleCandidate extends CandidateBase {
+  mode: "sample";
+}
+export interface FullCandidate extends CandidateBase {
+  mode: "full";
+  restart_line_id: string | null;
+}
+export interface UpdateCandidate extends CandidateBase {
+  mode: "update";
+  action: UpdateMode;
+  series_line_id: string;
+  base_run_id: string;
+}
+export type Candidate = SampleCandidate | FullCandidate | UpdateCandidate;
+
+export interface Meter {
+  limit: number;
+  held: number;
+  used: number;
+  remaining: number;
+}
+
+export interface Allowance {
+  snapshot: string;
+  text: Meter;
+  pages: (Meter & { kind: "finite"; policy: "verified" | "unverified" | "override" }) | { kind: "unlimited"; held: number; used: number };
+}
+
+interface PlanBase {
+  project_id: string;
+  upload_id: string;
+  revision: number;
+  allowance: Allowance;
+  country: string | null;
+}
+
+/** What the inputs can start now: the server's one offer plan, each candidate with its quote_id. */
+export type OfferPlan =
+  | (PlanBase & { kind: "choice"; selected: "sample" | "full"; sample: SampleCandidate; full: FullCandidate })
+  | (PlanBase & { kind: "whole_free"; selected: "sample"; sample: SampleCandidate; purpose: "start" })
+  | (PlanBase & {
+      kind: "replace_unpaid";
+      withdrawals: { order_id: string; revision: number; affected_targets: string[]; release_units: number }[];
+      proposed: SampleCandidate;
+    })
+  | (PlanBase & { kind: "full_only"; selected: "full"; full: FullCandidate; reason: string })
+  | (PlanBase & { kind: "update_only"; selected: "update"; update: UpdateCandidate })
+  | (PlanBase & { kind: "blocked"; reason: string; recovery: string });
 
 export interface UpdateChoice {
   mode: UpdateMode;
@@ -146,20 +209,36 @@ export interface UpdateChoice {
   base_run_id?: string | null;
 }
 
+/** The inputs a quote is asked for. */
 export interface Choice {
   target_locales: string[];
-  sample?: boolean;
   update?: UpdateChoice | null;
   selected_pages?: number[];
   glossary_upload_ids?: string[];
   reference_upload_ids?: string[];
 }
 
-export interface OrderBody extends Choice {
+interface StartBase {
+  upload_id: string;
+  expected_revision: 0;
+  quote_id: string;
+  country_if_unset: string | null;
   start_key: string;
-  quoted_subtotal_minor: number;
-  quoted_currency: Currency;
-  rights_attested?: boolean;
+  rights_attested: boolean;
+}
+
+/** The Start naming one candidate of the plan by its mode and quote_id. */
+export type StartChoice =
+  | (StartBase & { mode: "sample" })
+  | (StartBase & { mode: "full"; restart_line_id: string | null })
+  | (StartBase & { mode: "update"; action: UpdateMode; series_line_id: string; base_run_id: string });
+
+export interface OrderBody {
+  target_locales: string[];
+  selected_pages?: number[];
+  glossary_upload_ids?: string[];
+  reference_upload_ids?: string[];
+  start: StartChoice;
 }
 
 export interface Run {
@@ -192,6 +271,8 @@ export interface Order {
   requires_payment: boolean;
   checkout_url: string | null;
   replayed: boolean;
+  /** This order's own free draw; the workspace's balance is on each quote. */
+  allocation: { state: "none" } | { state: "held"; kind: string; reserved: number } | { state: "settled"; kind: string; reserved: number; used: number };
   runs: Run[];
 }
 
@@ -235,6 +316,10 @@ export interface EvidenceRow {
   excerpt: string | null;
   client_key: string | null;
   entry_refs: string[];
+  /** The source and delivered text of the row it names, when the current version has it. */
+  source: string | null;
+  delivered: string | null;
+  filename: string | null;
 }
 
 export interface QuestionDetail extends QuestionSummary {
@@ -301,12 +386,21 @@ export interface DeliveryReport {
   kind: string;
   strings_total: number | null;
   strings_delivered: number | null;
-  words_total: number | null;
-  words_clean: number | null;
   issues: Record<string, number>;
   resolution: Record<string, number>;
   glossary_conflicts: number;
   checks: { code: string; ok: boolean; done: number | null; total: number | null }[];
-  open_questions: number;
-  flagged_strings: number;
+}
+
+/** Audit data only. Excerpts are the caller's own rows. */
+export interface VerifyReport {
+  schema: "verify_report.v1";
+  report_checksum: string;
+  audit_id: string;
+  status: "queued" | "complete";
+  coverage: { entries_total: number; agent_entries_read: number; agent_stop: string | null };
+  counts: { certain: Record<string, number>; judged: Record<string, number> };
+  flagged_entries: number;
+  top: Array<{ rank: number; key: string; kind: string; source: string; target: string }>;
+  fix_offer: { strings: number; price_minor: number; currency: string };
 }

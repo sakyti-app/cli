@@ -3,7 +3,8 @@
 // number of reads; a repeated Idempotency-Key answers the first upload (200); superseding
 // anything but the lineage's latest version is `409 already_replaced`; update offers exist
 // only for an accepted newer version of a delivered, not busy file; a start_key answers its
-// first order (200) or `409 start_key_conflict`; a changed price is `409 quote_changed`.
+// first order (200) or `409 start_key_conflict`; a Start must name a candidate of the current
+// offer plan by mode and quote_id, else `409 quote_changed`.
 // Every request is recorded, so tests assert on what the client actually sent.
 
 import { createHash, randomUUID } from "node:crypto";
@@ -214,33 +215,47 @@ export class FakeSakyti {
     return rest;
   }
 
-  price(choice) {
+  /** One candidate of the plan, priced like the server: paid locales cost 1200 in full. Its
+   * quote_id digests the facts it offers, never the request's spelling of them. */
+  candidate(upload, choice, mode, update = null) {
     const paid = choice.target_locales.filter((l) => this.paidLocales.has(l));
-    return { subtotal: choice.sample ? 0 : paid.length * 1200, currency: "usd" };
+    const subtotal = mode === "sample" ? 0 : paid.length * 1200;
+    const scope = { kind: "text", unit: "source_word", entries: mode === "sample" && paid.length ? 1 : 2, total_entries: 2, source_quantity: upload.quantity ?? 1 };
+    const lines = choice.target_locales.map((locale) => {
+      const billable = mode !== "sample" && this.paidLocales.has(locale) ? scope.source_quantity : 0;
+      return { target_locale: locale, quantity: scope.source_quantity, reused: 0, free: scope.source_quantity - billable, billable_quantity: billable, unit_price_minor: 3, rank: billable ? 1 : null, price_minor: billable ? 1200 : 0 };
+    });
+    const price = { currency: "usd", lines, reserve: mode === "sample" ? scope.source_quantity * 2 : 0, minimum_adjustment_minor: 0, subtotal_minor: subtotal };
+    const facts = {
+      upload: upload.id,
+      targets: choice.target_locales,
+      pages: choice.selected_pages ?? [],
+      glossary: choice.glossary_upload_ids ?? [],
+      references: choice.reference_upload_ids ?? [],
+      update,
+      mode,
+      subtotal,
+      version: this.quoteVersion ?? 0,
+    };
+    return { mode, quote_id: "q_" + sha(JSON.stringify(facts)).slice(0, 24), scope, price };
   }
 
-  quoteOf(upload, choice) {
-    const { subtotal, currency } = this.price(choice);
-    return {
-      currency,
-      subtotal_minor: subtotal,
-      requires_payment: subtotal > 0,
-      free_reserved: 0,
-      available: null,
-      lines: choice.target_locales.map((locale) => ({
-        target_locale: locale,
-        unit: "word",
-        quantity: upload.quantity,
-        billable_quantity: upload.quantity,
-        unit_price_minor: this.paidLocales.has(locale) ? 10 : 0,
-        price_minor: this.paidLocales.has(locale) && !choice.sample ? 1200 : 0,
-      })),
-      update_mode: choice.update?.mode ?? null,
-      series_line_id: choice.update?.delivery_line_id ?? null,
-      base_run_id: choice.update?.base_run_id ?? null,
-      sample_entry_count: choice.sample ? 1 : null,
-      selected_pages: [],
-    };
+  /** The offer plan: an update, a choice when some locale is paid, else the whole file free. */
+  planOf(upload, choice) {
+    const base = { project_id: upload.project_id, upload_id: upload.id, revision: 0, country: "US", allowance: { snapshot: "s", text: { limit: 3000, held: 0, used: 0, remaining: 3000 }, pages: { kind: "finite", policy: "verified", limit: 3, held: 0, used: 0, remaining: 3 } } };
+    if (choice.update) {
+      const series = this.series.get(`${upload.lineage_upload_id}|${choice.target_locales[0]}`);
+      const target = {
+        action: choice.update.mode,
+        series_line_id: choice.update.delivery_line_id,
+        base_run_id: choice.update.base_run_id ?? series?.baseRunId ?? null,
+      };
+      const update = { ...this.candidate(upload, choice, "update", target), ...target };
+      return { ...base, kind: "update_only", selected: "update", update };
+    }
+    const sample = this.candidate(upload, choice, "sample");
+    if (!choice.target_locales.some((l) => this.paidLocales.has(l))) return { ...base, kind: "whole_free", selected: "sample", sample, purpose: "start" };
+    return { ...base, kind: "choice", selected: "sample", sample, full: { ...this.candidate(upload, choice, "full"), restart_line_id: null } };
   }
 
   makeOrder(upload, locales, purpose, subtotal, update) {
@@ -258,6 +273,7 @@ export class FakeSakyti {
       requires_payment: subtotal > 0,
       checkout_url: null,
       replayed: false,
+      allocation: subtotal > 0 ? { state: "none" } : { state: "held", kind: "char_unit", reserved: 2 },
       runs: [],
       _upload: upload,
       _update: update,
@@ -331,7 +347,7 @@ export class FakeSakyti {
       superseded_by_id: null,
       versions: [],
       quality: { has_exceptions: false, entries_total: 2, words_total: 6, words_clean: 6, page_count: null, lettered_page_count: null, clean_page_count: null },
-      open_questions: 0,
+      open_questions: 1,
       acknowledged: false,
       ack: null,
       expired: false,
@@ -385,6 +401,7 @@ export class FakeSakyti {
     this.requests.push(record);
     const send = (status, payload, headers = {}) => {
       const isBuffer = Buffer.isBuffer(payload);
+      if (!isBuffer) record.response = payload; // what the client was answered, for assertions
       res.writeHead(status, { "content-type": isBuffer ? "application/octet-stream" : "application/json", ...headers });
       res.end(isBuffer ? payload : JSON.stringify(payload));
     };
@@ -470,8 +487,9 @@ export class FakeSakyti {
     if ((m = path.match(/^\/api\/v1\/uploads\/([^/]+)\/(quote|orders)$/)) && method === "POST") {
       const upload = this.uploads.get(m[1]);
       if (!upload) return null;
-      const choice = record.json;
-      if (choice.sample && choice.update) return err(422, "sample_update_mixed", {}, "update");
+      const body = record.json;
+      const start = body.start;
+      const choice = m[2] === "quote" ? body : { ...body, start: undefined, update: start?.mode === "update" ? { mode: start.action, delivery_line_id: start.series_line_id, base_run_id: start.base_run_id } : undefined };
       if (choice.update && choice.target_locales.length !== 1) return err(422, "update_single_locale", {}, "target_locales");
       if (choice.update) {
         const s = this.series.get(`${upload.lineage_upload_id}|${choice.target_locales[0]}`);
@@ -480,9 +498,9 @@ export class FakeSakyti {
         if (!offered && !extra) return err(409, "revision_conflict");
         if (choice.update.base_run_id && s && s.baseRunId !== choice.update.base_run_id) return err(409, "revision_conflict");
       }
-      if (m[2] === "quote") return [200, this.quoteOf(upload, choice)];
-      const fingerprint = JSON.stringify({ ...choice, start_key: undefined, quoted_subtotal_minor: undefined, quoted_currency: undefined, rights_attested: undefined, upload: upload.id });
-      const prior = this.startKeys.get(choice.start_key);
+      if (m[2] === "quote") return [200, this.planOf(upload, choice)];
+      const fingerprint = JSON.stringify({ ...body, start: { ...start, start_key: undefined }, upload: upload.id });
+      const prior = this.startKeys.get(start.start_key);
       if (prior) {
         if (prior.fingerprint !== fingerprint) return err(409, "start_key_conflict", {}, "start_key");
         const earlier = this.orders.get(prior.orderId);
@@ -491,12 +509,13 @@ export class FakeSakyti {
         }
         return [200, { ...this.orderView(earlier), replayed: true }];
       }
-      if (choice.update && !choice.update.base_run_id) return err(422, "invalid_request", {}, "update.base_run_id");
-      const { subtotal } = this.price(choice);
-      if (subtotal !== choice.quoted_subtotal_minor || choice.quoted_currency !== "usd") return err(409, "quote_changed", { subtotal_minor: subtotal });
-      const purpose = choice.sample ? "sample" : choice.update ? "update" : "start";
+      const plan = this.planOf(upload, choice);
+      const named = { sample: plan.sample, full: plan.full, update: plan.update }[start.mode];
+      if (!named || named.quote_id !== start.quote_id) return err(409, "quote_changed", { kind: plan.kind });
+      const subtotal = named.price.subtotal_minor;
+      const purpose = start.mode === "update" ? "update" : start.mode === "sample" && plan.kind === "choice" ? "sample" : "start";
       const order = this.makeOrder(upload, choice.target_locales, purpose, subtotal, choice.update ?? null);
-      this.startKeys.set(choice.start_key, { fingerprint, orderId: order.id });
+      this.startKeys.set(start.start_key, { fingerprint, orderId: order.id });
       if (order.requires_payment && this.checkoutFails) {
         return err(503, "stripe_unavailable", { order_id: order.id, payment_id: order.payment_id });
       }
@@ -555,8 +574,8 @@ export class FakeSakyti {
       const d = this.deliveries.get(m[1]);
       if (!d) return null;
       return [200, {
-        kind: "text", strings_total: 2, strings_delivered: 2, words_total: 6, words_clean: 6, issues: {}, resolution: {},
-        glossary_conflicts: 0, checks: [{ code: "file_rebuilt", ok: true, done: null, total: null }], open_questions: 1, flagged_strings: 0,
+        kind: "text", strings_total: 2, strings_delivered: 2, issues: {}, resolution: {},
+        glossary_conflicts: 0, checks: [{ code: "file_rebuilt", ok: true, done: null, total: null }],
       }];
     }
     if ((m = path.match(/^\/api\/v1\/deliveries\/([^/]+)\/files\/(.+)$/)) && method === "GET") {

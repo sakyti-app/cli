@@ -12,6 +12,10 @@ Sign in to [app.sakyti.com](https://app.sakyti.com), open **Usage & team → API
 export SAKYTI_API_KEY=sk_live_...
 ```
 
+A key expires after 30 days unless you pick another expiry (90 days, 365 days or never) when you create
+it. An expired key is refused with `401 invalid_api_key`; create a new one and replace it wherever you
+set it, CI secrets included.
+
 Or keep it out of your shell history in `~/.config/sakyti/config.json`: `{"api_key": "sk_live_..."}`.
 Never commit it. `.sakyti.json` in your repository holds only the project and file mapping; it must
 be a regular file, and the CLI refuses a `.sakyti.json` symlink before sending anything.
@@ -79,6 +83,25 @@ a file Sakyti has not seen, or with `--mode full`.
 
 Paid orders never charge a card from the CLI: they print a Stripe Checkout link that you open
 yourself. Free orders and samples start at once.
+
+### Audit an existing translation
+
+```bash
+sakyti verify en.json ja.json --target-locale ja --agent
+sakyti verify game.po --target-locale de --mechanical-only --json
+sakyti verify ui.csv --source-column English --target-column French --target-locale fr
+```
+
+Use a key with read and write access that is not limited to selected projects. Verify accepts up to 300 strings and 256 KiB
+including upload overhead. The report includes counts, up to 20 findings with excerpts from the
+uploaded files, agent coverage and a fix estimate. It creates no order or translated file.
+
+Outside CI the default includes an agent review. CI runs structural checks unless you pass
+`--agent`. Repeating the same files, languages, columns and mode in your workspace reuses the
+report for 30 days. The default `--fail-on certain` exits 1 for confirmed structural defects.
+Use `--fail-on any` to include agent findings or `--fail-on none` to report without gating.
+A clean run exits 0. Invalid arguments exit 2. Exhausted agent quota or a pending audit at
+`--wait-seconds` exits 3 and prints the available report.
 
 ## 4. CI: GitHub Actions
 

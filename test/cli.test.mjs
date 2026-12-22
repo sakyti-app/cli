@@ -102,8 +102,13 @@ test("push of a changed ui.json supersedes its own lineage, waits, then binds ea
   const orders = fake.sent("POST", /\/orders$/);
   assert.equal(orders.length, 1);
   assert.deepEqual(orders[0].json.target_locales, ["fr"]);
-  assert.deepEqual(orders[0].json.update, { mode: "complete", delivery_line_id: fr.seriesId, base_run_id: fr.baseRunId });
-  assert.ok(fake.sent("POST", /(quote|orders)$/).every((r) => r.json.update), "no full-price order");
+  const { start } = orders[0].json;
+  assert.deepEqual(
+    [start.mode, start.action, start.series_line_id, start.base_run_id],
+    ["update", "complete", fr.seriesId, fr.baseRunId],
+  );
+  assert.ok(fake.sent("POST", /quote$/).every((r) => r.json.update), "every quote asks for the update");
+  assert.ok(orders.every((r) => r.json.start.mode === "update"), "no full-price order");
   assert.match(result.stdout, /fr: update order .* completed/);
   assert.match(result.stdout, /de: an order or update of this file in de is still in progress/);
 
@@ -115,7 +120,8 @@ test("push of a changed ui.json supersedes its own lineage, waits, then binds ea
 
 test("push run again answers the same upload and the same order", async () => {
   const { repo } = await twoUiFiles();
-  assert.equal((await sakyti(repo, ["push", "app/ui.json", "--target", "fr"])).status, 0);
+  const first = await sakyti(repo, ["push", "app/ui.json", "--target", "fr"]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
   const uploads = fake.uploads.size;
   const orders = fake.orders.size;
   const again = await sakyti(repo, ["push", "app/ui.json", "--target", "fr"]);
@@ -348,7 +354,7 @@ test("push from a subfolder reads each mapped path from the repository root, and
   const [rootUpload] = fake.sent("POST", /uploads$/);
   assert.equal(rootUpload.form.bytes.toString(), "Root strings, edited.\n");
   assert.equal(rootUpload.form.fields.supersedes_upload_id, root.id);
-  assert.equal(fake.sent("POST", /\/orders$/)[0].json.update.delivery_line_id, fr.seriesId);
+  assert.equal(fake.sent("POST", /\/orders$/)[0].json.start.series_line_id, fr.seriesId);
 
   fake.requests.length = 0;
   const argument = await sakyti(join(repo, "app"), ["push", "locales/en.json", "--target", "fr"]);
@@ -441,6 +447,78 @@ test("init refuses a dangling .sakyti.json symlink before creating a project or 
   assert.deepEqual((await readdir(repo)).sort(), [".sakyti.json", "ui.json"]);
 });
 
+test("init --create refuses any bad argument before it creates the project", async () => {
+  const bad = [
+    [["--out-pattern", "locales/{locale}"], 2, /must contain \{filename\}/],
+    [["--out-pattern", "{lang}/{filename}"], 2, /Unknown placeholder \{lang\}/],
+    [["--out-pattern", "../{filename}"], 1, /path traversal/],
+    [["--target", "French"], 2, /not a language code/],
+    [["--map", "ui.json=0a000000-0000-4000-8000-000000000001"], 2, /cannot be combined with --create/],
+    [["missing.json"], 1, /no such file/],
+  ];
+  const projects = fake.projects.size;
+  for (const [args, status, message] of bad) {
+    const repo = await scratch({ "ui.json": "Start.\n" });
+    const result = await sakyti(repo, ["init", "--create", "Game", ...args]);
+    assert.equal(result.status, status, args.join(" ") + result.stdout + result.stderr);
+    assert.match(result.stderr, message);
+    assert.deepEqual(await readdir(repo), ["ui.json"]);
+  }
+  assert.equal(fake.requests.length, 0);
+  assert.equal(fake.projects.size, projects);
+
+  const repo = await scratch({ "ui.json": "Start.\n" });
+  const made = await sakyti(repo, ["init", "--create", "Game", "--out-pattern", "{locale}/{filename}", "ui.json"]);
+  assert.equal(made.status, 0, made.stderr);
+  assert.equal(fake.projects.size, projects + 1);
+  assert.equal(JSON.parse(await readFile(join(repo, ".sakyti.json"), "utf8")).out_pattern, "{locale}/{filename}");
+});
+
+/** The `sakyti ...` commands a message names in backquotes, as argument lists. */
+const advised = (text) => [...text.matchAll(/`sakyti ([^`]+)`/g)].map((m) => m[1].split(" "));
+
+test("after a file-check timeout, the commands the message names order a new file without a refusal", async () => {
+  const project = fake.project();
+  fake.checkReads = 5;
+  const repo = await scratch({ "app/new.json": "Hello.\n", ".sakyti.json": manifest(project.id, {}, { target_locales: ["fr"] }) });
+  const timedOut = await sakyti(repo, ["push", "app/new.json", "--wait-seconds", "0"]);
+  assert.equal(timedOut.status, 3, timedOut.stderr);
+  assert.equal(fake.sent("POST", /\/orders$/).length, 0);
+  const upload = [...fake.uploads.values()].at(-1);
+  assert.ok(timedOut.stdout.includes(upload.id), timedOut.stdout);
+
+  const [status, ...rest] = advised(timedOut.stdout);
+  assert.match((await sakyti(repo, status)).stdout, /1 upload\(s\) still being checked/);
+  fake.uploads.get(upload.id).status = "accepted";
+  assert.doesNotMatch((await sakyti(repo, status)).stdout, /still being checked/);
+  assert.deepEqual(rest.map(([command]) => command), ["init", "push"]);
+  for (const args of rest) {
+    const result = await sakyti(repo, args);
+    assert.equal(result.status, 0, args.join(" ") + result.stdout + result.stderr);
+  }
+  assert.equal(fake.sent("POST", /uploads$/).length, 1);
+  const [order] = fake.sent("POST", /\/orders$/);
+  assert.equal(order.json.start.upload_id, upload.id);
+});
+
+test("after a file-check timeout of a mapped file, pushing once the check ended orders the update", async () => {
+  const { repo } = await twoUiFiles();
+  fake.checkReads = 5;
+  const push = ["push", "app/ui.json", "--target", "fr"];
+  const timedOut = await sakyti(repo, [...push, "--wait-seconds", "0"]);
+  assert.equal(timedOut.status, 3, timedOut.stderr);
+  const [status, ...rest] = advised(timedOut.stdout);
+  assert.deepEqual([status, rest], [["status"], []]);
+  assert.match(timedOut.stdout, /then push app\/ui\.json again/);
+
+  // Pushing before the check ends is the refusal the message warns off.
+  assert.match((await sakyti(repo, push)).stdout, /refused: .*still being checked/);
+  [...fake.uploads.values()].at(-1).status = "accepted";
+  const ordered = await sakyti(repo, push);
+  assert.equal(ordered.status, 0, ordered.stdout + ordered.stderr);
+  assert.equal(fake.sent("POST", /\/orders$/).at(-1).json.start.mode, "update");
+});
+
 test("pull refuses a symlinked folder that redirects inside the repository", async () => {
   const { repo } = await twoUiFiles();
   await mkdir(join(repo, "src/secret"), { recursive: true });
@@ -450,4 +528,30 @@ test("pull refuses a symlinked folder that redirects inside the repository", asy
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /redirects app\/locales\/fr\/ui\.fr\.json to src\/secret\/ui\.fr\.json/);
   assert.deepEqual(await readdir(join(repo, "src/secret")), []);
+});
+
+test("repeating --mode full after free allowance ends reuses the same start_key and never duplicates", async () => {
+  const project = fake.project();
+  const repo = await scratch({
+    "app/ui.json": "Press start.\n",
+    ".sakyti.json": manifest(project.id, {}),
+  });
+  const ordersBefore = fake.orders.size;
+  const first = await sakyti(repo, ["push", "app/ui.json", "--mode", "full", "--target", "fr"]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const firstOrders = fake.sent("POST", /\/orders$/);
+  assert.equal(firstOrders.length, 1);
+  assert.equal(firstOrders[0].json.start.mode, "sample"); // whole_free candidate
+  assert.equal(fake.orders.size, ordersBefore + 1);
+
+  // Free allowance is now consumed: the next quote returns a paid full candidate.
+  fake.paidLocales = new Set(["fr"]);
+  const second = await sakyti(repo, ["push", "app/ui.json", "--mode", "full", "--target", "fr"]);
+  assert.equal(second.status, 3, second.stdout + second.stderr);
+  assert.match(second.stdout, /start_key_conflict/);
+  const allOrders = fake.sent("POST", /\/orders$/);
+  assert.equal(allOrders.length, 2);
+  assert.equal(allOrders[1].json.start.mode, "full");
+  assert.equal(allOrders[1].json.start.start_key, allOrders[0].json.start.start_key);
+  assert.equal(fake.orders.size, ordersBefore + 1);
 });

@@ -18,18 +18,18 @@
 import { createHash } from "node:crypto";
 
 import type { SakytiClient } from "./client.js";
-import { SakytiApiError, SakytiUsageError } from "./errors.js";
+import { hintOf, SakytiApiError, SakytiUsageError } from "./errors.js";
 import type { FileMapping } from "./manifest.js";
 import { commitWrite, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
 import {
   TERMINAL_RUN_STATES,
   type Choice,
-  type Currency,
   type DeliveryReport,
   type Order,
-  type OrderBody,
+  type Candidate,
+  type OfferPlan,
+  type StartChoice,
   type ProjectFiles,
-  type Quote,
   type Upload,
   type UploadKind,
   type UpdateMode,
@@ -72,12 +72,13 @@ export function uploadKey(request: {
   return `up_${sha256Hex(canonical(request)).slice(0, 40)}`;
 }
 
-/** A stable `start_key`: the same order request on the same upload always sends the same key. */
-export function startKey(uploadId: string, choice: Choice): string {
+/** A stable `start_key`: the same order request on the same upload always sends the same key,
+ * so a rerun of a job that already ordered is refused (`start_key_conflict`), never doubled. */
+export function startKey(uploadId: string, choice: Choice, mode: string): string {
   const logical = {
     upload_id: uploadId,
-    target_locales: [...choice.target_locales].sort(),
-    sample: Boolean(choice.sample),
+    target_locales: [...choice.target_locales],
+    mode,
     update: choice.update
       ? {
           mode: choice.update.mode,
@@ -85,9 +86,9 @@ export function startKey(uploadId: string, choice: Choice): string {
           base_run_id: choice.update.base_run_id ?? null,
         }
       : null,
-    selected_pages: [...(choice.selected_pages ?? [])].sort((a, b) => a - b),
-    glossary_upload_ids: [...(choice.glossary_upload_ids ?? [])].sort(),
-    reference_upload_ids: [...(choice.reference_upload_ids ?? [])].sort(),
+    selected_pages: [...(choice.selected_pages ?? [])],
+    glossary_upload_ids: [...(choice.glossary_upload_ids ?? [])],
+    reference_upload_ids: [...(choice.reference_upload_ids ?? [])],
   };
   return `st_${sha256Hex(canonical(logical)).slice(0, 40)}`;
 }
@@ -99,11 +100,11 @@ export function formatMoney(minor: number, currency: string): string {
   return `${minor} ${currency} (minor units)`;
 }
 
-/** The quoted quantity per unit, e.g. {word: 120}. */
-export function quantities(quote: Quote): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const line of quote.lines) out[line.unit] = (out[line.unit] ?? 0) + line.quantity;
-  return out;
+/** The candidate's quantity per unit, e.g. {word: 120}. */
+export function quantities(candidate: Candidate): Record<string, number> {
+  const { scope } = candidate;
+  if (scope.kind === "manga") return { page: scope.pages.length };
+  return { [scope.unit === "source_character" ? "character" : "word"]: scope.source_quantity };
 }
 
 export function describeQuantities(byUnit: Record<string, number>): string {
@@ -111,9 +112,45 @@ export function describeQuantities(byUnit: Record<string, number>): string {
   return parts.length ? parts.join(", ") : "nothing billable";
 }
 
-function asCurrency(value: string): Currency {
-  if (value === "usd" || value === "jpy") return value;
-  throw new SakytiUsageError(`The quote's currency ${JSON.stringify(value)} is not one this client can order in.`);
+export type Wanted = "full" | "sample" | "update";
+export type Picked = { candidate: Candidate } | { refusal: string; params: Record<string, string> };
+
+/**
+ * The candidate an unattended action takes: a full build stays full (or takes the whole file
+ * free), a sample only when asked, an update only an update. It never confirms the replacement
+ * of a waiting paid order: that needs a person (`payment_pending`).
+ */
+export function pick(plan: OfferPlan, wanted: Wanted): Picked {
+  switch (plan.kind) {
+    case "choice":
+      if (wanted !== "update") return { candidate: wanted === "sample" ? plan.sample : plan.full };
+      break;
+    case "whole_free":
+      if (wanted !== "update") return { candidate: plan.sample };
+      break;
+    case "full_only":
+      if (wanted === "full") return { candidate: plan.full };
+      if (wanted === "sample") return { refusal: "sample_unavailable", params: { reason: plan.reason } };
+      break;
+    case "update_only":
+      if (wanted === "update") return { candidate: plan.update };
+      break;
+    case "replace_unpaid":
+      return { refusal: "payment_pending", params: { recovery: "cancel_unpaid" } };
+    case "blocked":
+      return { refusal: plan.reason, params: { recovery: plan.recovery } };
+  }
+  return { refusal: "offer_mismatch", params: { kind: plan.kind } };
+}
+
+/** The Start of a candidate, by its own mode and quote id. */
+export function startOf(uploadId: string, candidate: Candidate, key: string, rightsAttested: boolean): StartChoice {
+  const base = { upload_id: uploadId, expected_revision: 0 as const, quote_id: candidate.quote_id, country_if_unset: null };
+  const common = { ...base, start_key: key, rights_attested: rightsAttested };
+  if (candidate.mode === "sample") return { ...common, mode: "sample" };
+  if (candidate.mode === "full") return { ...common, mode: "full", restart_line_id: candidate.restart_line_id };
+  const { action, series_line_id, base_run_id } = candidate;
+  return { ...common, mode: "update", action, series_line_id, base_run_id };
 }
 
 /** Poll delays: 0.5 s, 1 s, 2 s, then every 5 s. */
@@ -173,6 +210,7 @@ export async function waitForOrder(
 
 export type SkipCode =
   | "busy"
+  | "payment_pending"
   | "stale"
   | "ambiguous"
   | "not_delivered"
@@ -187,6 +225,8 @@ export type LocalePlan =
 
 const SKIP_MESSAGES: Record<SkipCode, (locale: string) => string> = {
   busy: (l) => `${l}: an order or update of this file in ${l} is still in progress; push again once it is delivered`,
+  payment_pending: (l) =>
+    `${l}: an order of this file in ${l} is waiting for payment; pay for it or cancel it in the portal, then push again`,
   stale: (l) => `${l}: a newer version of this file is now its latest on Sakyti; run \`sakyti init\` to refresh the mapping, then push again`,
   ambiguous: (l) => `${l}: more than one delivered series offers an update of this version in ${l}; choose one in the portal`,
   not_delivered: (l) => `${l}: this file has never been delivered in ${l}; order it explicitly with --mode full`,
@@ -224,6 +264,9 @@ export function planUpdates(
     const language = source?.languages.find((l) => l.target_locale === locale);
     if (!language || language.state === "not_started") return skip(locale, "not_delivered");
     if (language.state === "in_progress") return skip(locale, "busy");
+    if (language.state === "awaiting_payment" || language.state === "payment_pending") {
+      return skip(locale, "payment_pending");
+    }
     if (language.state === "sample_delivered") return skip(locale, "sample_only");
     if (language.state === "ended") return skip(locale, "ended");
     return skip(locale, fresh ? "no_offer" : "up_to_date");
@@ -260,7 +303,9 @@ export interface LocaleResult {
   action: "update" | "full" | "sample" | "skip";
   code?: SkipCode;
   message?: string;
-  quote?: Quote;
+  quote?: OfferPlan;
+  /** The candidate of `quote` this action started. */
+  candidate?: Candidate;
   order?: Order;
   error?: { status: number; code: string; hint: string; params: Record<string, string | number> };
   /**
@@ -289,21 +334,24 @@ async function order(
   ctx: PushContext,
   uploadId: string,
   choice: Choice,
-  action: LocaleResult["action"],
+  action: Exclude<LocaleResult["action"], "skip">,
   rightsAttested: boolean,
 ): Promise<LocaleResult> {
   const result: LocaleResult = { locales: choice.target_locales, action };
   try {
-    const quote = await ctx.client.quote(uploadId, choice);
-    result.quote = quote;
-    const body: OrderBody = {
-      ...choice,
-      start_key: startKey(uploadId, choice),
-      quoted_subtotal_minor: quote.subtotal_minor,
-      quoted_currency: asCurrency(quote.currency),
-      rights_attested: rightsAttested,
-    };
-    result.order = await ctx.client.startOrder(uploadId, body);
+    const plan = await ctx.client.quote(uploadId, choice);
+    result.quote = plan;
+    const picked = pick(plan, action);
+    if ("refusal" in picked) {
+      const params = picked.params;
+      result.error = { status: 409, code: picked.refusal, hint: hintOf(picked.refusal, params), params };
+      return result;
+    }
+    result.candidate = picked.candidate;
+    const { update: _update, ...inputs } = choice;
+    const key = startKey(uploadId, choice, action);
+    const start = startOf(uploadId, picked.candidate, key, rightsAttested);
+    result.order = await ctx.client.startOrder(uploadId, { ...inputs, start });
   } catch (error) {
     if (!(error instanceof SakytiApiError)) throw error;
     result.error = { status: error.status, code: error.code, hint: error.hint, params: error.params };
@@ -392,12 +440,17 @@ export async function pushFile(
     const waited = await waitForUpload(client, sent.upload, options.waitMs, ctx);
     upload = waited.upload;
     if (waited.timedOut) {
+      // An unmapped file is refused by name (`ambiguous_name`) once its first upload is accepted, so
+      // it is mapped with `init` first; a mapped one is refused (`busy`) until its check ends.
+      const next = lineage
+        ? `then push ${path} again`
+        : `then run \`sakyti init ${path}\` to map the uploaded file and \`sakyti push ${path} --mode full\` to order it`;
       return {
         path,
         outcome: "timeout",
         upload,
         mapping: null,
-        refusal: { code: "timeout", message: `${path}: the check of upload ${upload.id} has not ended yet; push again later (the same upload is reused).` },
+        refusal: { code: "timeout", message: `${path}: Sakyti is still checking upload ${upload.id}, and nothing was ordered. Wait until \`sakyti status\` lists no upload still being checked, ${next}.` },
         results: [],
       };
     }
@@ -439,7 +492,7 @@ export async function pushFile(
       results.push(await order(ctx, upload.id, choice, "update", options.rightsAttested));
     }
   } else if (options.locales.length && (fresh || options.mode === "full")) {
-    const choice: Choice = { target_locales: [...options.locales], sample: options.sample, ...attachments };
+    const choice: Choice = { target_locales: [...options.locales], ...attachments };
     results.push(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options.rightsAttested));
   }
 
@@ -479,7 +532,6 @@ export interface PullResult {
     words_total: number | null;
     words_clean: number | null;
     open_questions: number;
-    flagged_strings: number;
     checks: { code: string; ok: boolean }[];
     has_exceptions: boolean;
   } | null;
@@ -592,10 +644,9 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
     report = {
       strings_total: full.strings_total,
       strings_delivered: full.strings_delivered,
-      words_total: full.words_total,
-      words_clean: full.words_clean,
-      open_questions: full.open_questions,
-      flagged_strings: full.flagged_strings,
+      words_total: detail.quality.words_total,
+      words_clean: detail.quality.words_clean,
+      open_questions: detail.open_questions,
       checks: full.checks.map((c) => ({ code: c.code, ok: c.ok })),
       has_exceptions: detail.has_exceptions,
     };

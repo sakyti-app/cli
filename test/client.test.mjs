@@ -79,11 +79,13 @@ test("an order whose answer was lost is retried under its start_key and answers 
   const project = fake.project();
   const source = fake.acceptedUpload(project.id, "ui.json", "Start the engine.");
   fake.failNext = [{ method: "POST", pattern: /orders$/, status: 504, times: 1, after: true }];
-  const body = { target_locales: ["fr"], start_key: "st_order_key_0001", quoted_subtotal_minor: 0, quoted_currency: "usd" };
-  const order = await client.startOrder(source.id, body);
+  const plan = await client.quote(source.id, { target_locales: ["fr"] });
+  assert.equal(plan.kind, "whole_free");
+  const start = { mode: "sample", upload_id: source.id, expected_revision: 0, quote_id: plan.sample.quote_id, country_if_unset: null, start_key: "st_order_key_0001", rights_attested: false };
+  const order = await client.startOrder(source.id, { target_locales: ["fr"], start });
   const posts = fake.sent("POST", /orders$/);
   assert.equal(posts.length, 2);
-  assert.deepEqual(posts.map((r) => r.json.start_key), ["st_order_key_0001", "st_order_key_0001"]);
+  assert.deepEqual(posts.map((r) => r.json.start.start_key), ["st_order_key_0001", "st_order_key_0001"]);
   assert.equal(order.replayed, true);
   assert.equal([...fake.orders.values()].filter((o) => o.upload_id === source.id).length, 1);
 });
@@ -116,14 +118,13 @@ test("refusals keep status, code, params and field, with a hint", async () => {
   const project = fake.project();
   const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
   fake.paidLocales = new Set(["fr"]);
-  const changed = await client
-    .startOrder(source.id, { target_locales: ["fr"], start_key: "st_quote_changed_1", quoted_subtotal_minor: 0, quoted_currency: "usd" })
-    .catch((error) => error);
+  const start = { mode: "full", upload_id: source.id, expected_revision: 0, quote_id: "q_stale", country_if_unset: null, start_key: "st_quote_changed_1", rights_attested: false, restart_line_id: null };
+  const changed = await client.startOrder(source.id, { target_locales: ["fr"], start }).catch((error) => error);
   fake.paidLocales = new Set();
   assert.ok(changed instanceof SakytiApiError);
   assert.equal(changed.status, 409);
   assert.equal(changed.code, "quote_changed");
-  assert.deepEqual(changed.params, { subtotal_minor: 1200 });
+  assert.deepEqual(changed.params, { kind: "choice" });
   assert.match(changed.message, /Quote again/);
 
   const question = fake.question(project.id);
@@ -136,7 +137,7 @@ test("refusals keep status, code, params and field, with a hint", async () => {
   const invalid = await client.answerClarification(question.id, { option: "nobody" }).catch((error) => error);
   assert.deepEqual([invalid.status, invalid.code, invalid.field], [422, "select_current_option", "option"]);
 
-  for (const code of ["terms_required", "insufficient_scope", "pending_paid_order_exists", "start_key_conflict", "processing_limit"]) {
+  for (const code of ["terms_required", "insufficient_scope", "payment_pending", "start_key_conflict", "processing_limit"]) {
     fake.failNext = [{ method: "GET", pattern: /whoami$/, status: code === "terms_required" || code === "insufficient_scope" ? 403 : 409, times: 1, body: { code, params: {} } }];
     const error = await client.whoami().catch((e) => e);
     assert.equal(error.code, code);

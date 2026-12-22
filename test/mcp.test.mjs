@@ -113,8 +113,10 @@ test("upload, quote and a paid order: checkout_url goes to the developer, retrie
     assert.equal(again.body.upload.id, uploaded.body.upload.id);
 
     const quote = await mcp.call("sakyti_quote", { upload_id: uploaded.body.upload.id, target_locales: ["fr"] });
-    assert.deepEqual([quote.body.subtotal_minor, quote.body.amount, quote.body.requires_payment], [1200, "$12.00", true]);
-    const args = { upload_id: uploaded.body.upload.id, target_locales: ["fr"], quoted_subtotal_minor: 1200, quoted_currency: "usd" };
+    // The whole file was asked for: the full candidate, never the free sample beside it.
+    assert.deepEqual([quote.body.plan.kind, quote.body.candidate.mode, quote.body.amount], ["choice", "full", "$12.00"]);
+    const { quote_id } = quote.body.candidate;
+    const args = { upload_id: uploaded.body.upload.id, target_locales: ["fr"], mode: "full", quote_id };
     const order = await mcp.call("sakyti_localize", args);
     assert.equal(order.body.status, "awaiting_payment");
     assert.match(order.body.checkout_url, /^https:\/\/checkout\.stripe\.com\//);
@@ -146,7 +148,10 @@ test("a new version's update offers are read after acceptance and ordered per la
     assert.deepEqual([offer.upload_id, offer.target_locale, offer.delivery_line_id, offer.base_run_id], [uploaded.body.upload.id, "fr", series.seriesId, series.baseRunId]);
     assert.equal(files.body.sources[0].latest_upload_id, uploaded.body.upload.id);
     const update = { mode: "complete", delivery_line_id: offer.delivery_line_id, base_run_id: offer.base_run_id };
-    const order = await mcp.call("sakyti_localize", { upload_id: offer.upload_id, target_locales: ["fr"], update, quoted_subtotal_minor: 0, quoted_currency: "usd" });
+    const quote = await mcp.call("sakyti_quote", { upload_id: offer.upload_id, target_locales: ["fr"], update });
+    assert.equal(quote.body.candidate.mode, "update");
+    const named = { mode: "update", quote_id: quote.body.candidate.quote_id };
+    const order = await mcp.call("sakyti_localize", { upload_id: offer.upload_id, target_locales: ["fr"], update, ...named });
     assert.equal(order.isError, false, JSON.stringify(order.body));
     assert.equal(order.body.purpose, "update");
     const run = await mcp.call("sakyti_run_status", { run_id: order.body.runs[0].run_id });
@@ -220,7 +225,8 @@ test("pull writes inside the requested folder and refuses traversal and protecte
     assert.equal(pulled.isError, false, JSON.stringify(pulled.body));
     assert.deepEqual(pulled.body.written, ["i18n/fr/ui.fr.json"]);
     assert.equal(await readFile(join(workspace, "i18n/fr/ui.fr.json"), "utf8"), "fr: Start the engine.\n");
-    assert.equal(pulled.body.report.strings_delivered, 2);
+    const { strings_delivered, words_total, open_questions } = pulled.body.report;
+    assert.deepEqual([strings_delivered, words_total, open_questions], [2, 6, 1]);
 
     const traversal = await mcp.call("sakyti_pull_delivery", { delivery_id: bad.runs[0].delivery_id, out_dir: "i18n" });
     assert.equal(traversal.isError, true);
@@ -244,7 +250,9 @@ test("a Checkout failing after admission returns the order and payment ids and h
   const workspace = await scratch();
   const mcp = await connect(workspace);
   try {
-    const result = await mcp.call("sakyti_localize", { upload_id: source.id, target_locales: ["fr"], quoted_subtotal_minor: 1200, quoted_currency: "usd" });
+    const quote = await mcp.call("sakyti_quote", { upload_id: source.id, target_locales: ["fr"] });
+    const named = { mode: "full", quote_id: quote.body.candidate.quote_id };
+    const result = await mcp.call("sakyti_localize", { upload_id: source.id, target_locales: ["fr"], ...named });
     assert.equal(result.isError, true);
     const [order] = [...fake.orders.values()].filter((o) => o.upload_id === source.id);
     assert.deepEqual(result.body.error.params, { order_id: order.id, payment_id: order.payment_id });

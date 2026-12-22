@@ -1,11 +1,11 @@
 ---
 name: sakyti-localize
-description: Localize this repository's UI string files with Sakyti - upload them, quote and start the order, answer Sakyti's questions from the code, and pull the translated files back. Use when the developer asks to localize, translate, or update translations with Sakyti.
+description: Localize this repository's UI string files with Sakyti - upload them, quote and start the order, answer Sakyti's questions from the code, pull the translated files back, and audit existing translations. Use when the developer asks to localize, translate, update or check translations with Sakyti.
 ---
 
 # Localize with Sakyti
 
-Sakyti translates the string files; you run the loop around it with the `sakyti_*` MCP tools
+Sakyti's AI pipeline translates the string files; you run the loop around it with the `sakyti_*` MCP tools
 (server: `npx -y @sakyti/cli mcp`, key in `SAKYTI_API_KEY`). When the developer asked for Sakyti
 localization, never translate or rewrite strings yourself, never edit delivered translations by
 hand, and never switch to another service. If Sakyti refuses or waits for payment, stop and tell the
@@ -13,14 +13,25 @@ developer what it said.
 
 ## 1. Find the source files
 
-Look for the files that hold the source-language strings: `en.json`, `locales/en/*.json`, `*.po`,
-`strings.xml`, `Localizable.strings`, `*.resx`, `*.arb`, `*.xliff`, i18n YAML. If `.sakyti.json`
-exists at the repository root, it already names the project and maps each source path to its
-uploaded file. If it is unclear which files are sources, ask the developer.
+Look for the files that hold the source-language strings, such as `en.json`, `locales/en/*.json`,
+`strings.xml` or `Localizable.strings`. Sakyti reads exactly these 12 text formats: TXT, SRT, DOCX,
+JSON, XML, XLIFF (`.xliff`, `.xlf`), PO (`.po`, `.pot`), CSV, TSV, XLSX, `.strings`, and a ZIP of
+such files. If the strings are in any other format, do not upload or convert them yourself: tell the
+developer to export them to one of these.
+
+If `.sakyti.json` exists at the repository root, it already names the project and maps each source
+path to its uploaded file. If it is unclear which files are sources, ask the developer.
 
 ## 2. Check the key and the project
 
 Call `sakyti_whoami`. Uploading and ordering need the `write` scope; paid orders need `billing`.
+
+API keys expire 30 days after creation unless the developer picks another expiry (90 days, 365 days
+or never) when creating the key in the portal; `key.expires_at` in the answer is this key's end date,
+or null when it never expires. An expired key is refused with `401 invalid_api_key`: ask the developer
+to create a new key at https://app.sakyti.com and to set it in `SAKYTI_API_KEY`. Never ask them to
+paste a key into the chat.
+
 Use the project in `.sakyti.json`, or `sakyti_list_projects`, or ask the developer for a project name
 and source language and call `sakyti_create_project`.
 
@@ -37,8 +48,12 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
 
 ## 4. Quote and start
 
-- A new file: `sakyti_quote` with `target_locales`, then `sakyti_localize` with the quote's
-  `subtotal_minor` and `currency`.
+- A new file: `sakyti_quote` with `target_locales` (and `sample: true` only when the developer asked
+  for a free sample). It returns the server's plan and the one `candidate` it would start, with that
+  candidate's `mode`, `quote_id` and price. Call `sakyti_localize` with exactly that `mode` and
+  `quote_id`. A quote that returns no candidate names the reason in `next_step` (for example an
+  unpaid order the developer must cancel in the portal first): tell the developer, never work
+  around it. `quote_changed` means quote again.
 - A new version of a delivered file: only after it is accepted, call `sakyti_list_project_files` and
   take the `update_offers` whose `upload_id` is this upload. Quote and order each language
   separately with `update: {mode: "complete", delivery_line_id, base_run_id}` from its offer.
@@ -62,7 +77,7 @@ which UI element shows the string, what each placeholder holds, length limits, p
 a variable.
 
 - If the code settles it, answer with `sakyti_answer_clarification`: the option, and at most one or
-  two plain sentences in `note` for the translator. No file paths or stack traces in the note; keep
+  two plain sentences in `note` for Sakyti. No file paths or stack traces in the note; keep
   your `file:line` citations for your summary to the developer.
 - If it is a creative or product choice (tone, naming, brand voice, what the product should say),
   show the developer the question, the options and `recommended_option`, and wait for their answer.
@@ -75,6 +90,36 @@ Call `sakyti_pull_delivery` with the run's `delivery_id`, the repository's local
 `out_dir`, and a `path_pattern` such as `{locale}/{filename}` matching the project's layout. Then run
 the repository's own build, lint and tests. Report the written files, the quality summary, the
 questions you answered (with your citations) and the ones waiting for the developer.
+
+## Audit an existing translation
+
+`sakyti verify` checks a translation that already exists. It creates no order and writes no file. It
+is a CLI command, not an MCP tool:
+
+```bash
+npx -y @sakyti/cli verify en.json ja.json --target-locale ja --mechanical-only
+npx -y @sakyti/cli verify game.po --target-locale de --agent
+npx -y @sakyti/cli verify ui.csv --source-column English --target-column French --target-locale fr
+```
+
+- Files: JSON or `.strings` as a source and a target file; PO, XLIFF, CSV, TSV or XLSX as one
+  bilingual file or as a pair. Tables need `--source-column` and `--target-column`, and a pair of
+  tables also needs `--key-column`. The limit is 300 strings and 256 KiB per audit.
+- `--mechanical-only` runs the structural checks (placeholders, markup, missing strings).
+  `--agent` adds an AI review of meaning, terms and register, which has a daily quota. The default is
+  `--agent`, or `--mechanical-only` when `CI` is set.
+- Exit status: 0 clean, 1 defects found, 2 invalid arguments, 3 quota used up or review still
+  running. `--fail-on certain|any|none` chooses which findings exit 1; `--json` prints the report.
+- The key needs `read` and `write` and must not be limited to selected projects.
+
+Without the CLI, send the same audit as `POST https://app.sakyti.com/api/v1/verify` with
+`Authorization: Bearer $SAKYTI_API_KEY` and multipart fields `source` (file), `target` (file,
+optional), `target_locale`, and optionally `source_locale`, `source_column`, `target_column`,
+`key_column` and `agent` (`true` or `false`). While the report's `status` is `queued`, read
+`GET /api/v1/verify/{audit_id}` until it is `complete`.
+
+Report the counts and the listed findings to the developer. Do not edit the translation yourself
+unless they ask for it.
 
 ## Without MCP
 

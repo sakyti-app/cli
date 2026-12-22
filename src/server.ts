@@ -18,9 +18,9 @@ import * as z from "zod";
 
 import { SakytiClient } from "./client.js";
 import { resolveCredentials } from "./config.js";
-import { SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { hintOf, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import { canonicalSource, ensureDirInside, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
-import type { Choice, Currency, Order, ProjectFiles, QuestionDetail, Upload } from "./types.js";
+import type { Choice, Order, ProjectFiles, QuestionDetail, StartChoice, Upload } from "./types.js";
 import { USER_AGENT, VERSION } from "./version.js";
 import {
   describeQuantities,
@@ -29,6 +29,7 @@ import {
   quantities,
   serverFilename,
   sha256Hex,
+  pick,
   startKey,
   uploadKey,
   waitForUpload,
@@ -61,7 +62,7 @@ const CLARIFICATION_GUIDANCE = `Questions are optional: an unanswered question k
 search this repository for each row's client_key (the string's key in the source file) and the
 places that use it: what UI element shows it, what each placeholder holds, a length limit.
 If the code settles the question, answer it with sakyti_answer_clarification. Keep the note to one
-or two plain sentences for the translator, with no file paths or stack traces; keep your file:line
+or two plain sentences for Sakyti, with no file paths or stack traces; keep your file:line
 citations for your summary to the developer. If it is a creative or product choice (tone, naming,
 brand voice, what the product should say), show the developer the question, its options and
 recommended_option, and wait for their decision before answering.`;
@@ -78,7 +79,7 @@ const UPDATE = z
 const CHOICE = {
   upload_id: ID.describe("An accepted source upload"),
   target_locales: z.array(LOCALE).min(1).max(40),
-  sample: z.boolean().optional().describe("A free sample instead of the whole file"),
+  sample: z.boolean().optional().describe("Ask for a free sample instead of the whole file"),
   update: UPDATE.optional(),
   glossary_upload_ids: z.array(ID).max(50).optional(),
   reference_upload_ids: z.array(ID).max(50).optional(),
@@ -99,7 +100,7 @@ const REFRESH: Record<string, string> = {
   revision_in_progress: "Another run of this language is in progress. Call sakyti_get_clarifications again after it finishes, then answer.",
   delivery_changed: "The delivered version changed. Call sakyti_get_clarifications again and answer the question as it reads now.",
   already_answered: "Someone already answered. Call sakyti_get_clarifications with status \"all\" to read the answer.",
-  quote_changed: "Call sakyti_quote again and submit the new subtotal_minor and currency.",
+  quote_changed: "Call sakyti_quote again and pass the quote_id of the candidate it now offers.",
   revision_conflict: "Call sakyti_list_project_files again and use the current update offer's delivery_line_id and base_run_id.",
   insufficient_scope: "Ask the developer for a key with the needed scope (billing for paid orders and Checkout) from the portal's Usage page.",
   terms_required: "Ask the developer to sign in to the portal once and accept the current Terms of Service.",
@@ -274,7 +275,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
     {
       name: z.string().min(1).max(200),
       source_locale: LOCALE.optional().describe("The language the strings are written in"),
-      guidelines: z.string().max(20000).optional().describe("Notes for the translators: audience, tone, terms"),
+      guidelines: z.string().max(2000).optional().describe("What Sakyti should follow in this project: audience, tone, terms"),
       creation_key: z.string().min(1).max(128).optional(),
     },
     ADDITIVE,
@@ -364,46 +365,67 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_quote",
-    "The price of a full order, a free sample (sample=true) or one language's update (update with delivery_line_id " +
-      "from an update offer). Nothing is held. An update quotes exactly one target language.",
+    "What these languages can start now: the offer plan, with the candidate this request would take (the whole " +
+      "file, a free sample with sample=true, or one language's update with update) and its quote_id. Nothing is held.",
     CHOICE,
     READ,
     async (args, client) => {
-      const quote = await client.quote(args.upload_id, choiceOf(args));
+      const plan = await client.quote(args.upload_id, choiceOf(args));
+      const picked = pick(plan, args.update ? "update" : args.sample ? "sample" : "full");
+      if ("refusal" in picked) {
+        return { plan, candidate: null, refused: picked.refusal, next_step: hintOf(picked.refusal, picked.params) };
+      }
+      const { candidate } = picked;
+      const { subtotal_minor: due, currency } = candidate.price;
       return {
-        ...quote,
-        amount: formatMoney(quote.subtotal_minor, quote.currency),
-        quantity: describeQuantities(quantities(quote)),
-        next_step: quote.requires_payment
-          ? "A paid order: call sakyti_localize with this subtotal_minor and currency; it returns checkout_url for the developer to confirm in their browser."
-          : "Free: call sakyti_localize with this subtotal_minor and currency to start at once.",
+        plan,
+        candidate: { mode: candidate.mode, quote_id: candidate.quote_id, scope: candidate.scope, price: candidate.price },
+        amount: formatMoney(due, currency),
+        quantity: describeQuantities(quantities(candidate)),
+        next_step: due
+          ? `A paid order: call sakyti_localize with mode ${candidate.mode} and this quote_id; it returns checkout_url for the developer to confirm in their browser.`
+          : `Free: call sakyti_localize with mode ${candidate.mode} and this quote_id to start at once.`,
       };
     },
   );
 
   tool(
     "sakyti_localize",
-    "Start the order just quoted: pass the quote's subtotal_minor and currency. Free orders start at once. A paid " +
-      "order waits for payment and returns checkout_url: show it to the developer only. Retrying the same request " +
-      "answers the same order (start_key).",
+    "Start the candidate just quoted: pass its mode and quote_id. Free orders start at once. A paid order waits " +
+      "for payment and returns checkout_url: show it to the developer only. Retrying the same request answers the " +
+      "same order (start_key).",
     {
       ...CHOICE,
-      quoted_subtotal_minor: z.number().int().min(0),
-      quoted_currency: z.enum(["usd", "jpy"]),
+      mode: z.enum(["sample", "full", "update"]).describe("The quoted candidate's mode"),
+      quote_id: z.string().min(1).describe("The quoted candidate's quote_id"),
       rights_attested: z.boolean().optional(),
       start_key: z.string().regex(/^[A-Za-z0-9_-]{8,48}$/).optional().describe("Defaults to one derived from the request"),
     },
     DESTRUCTIVE,
     async (args, client) => {
       const choice = choiceOf(args);
-      const order = await client.startOrder(args.upload_id, {
-        ...choice,
-        start_key: args.start_key ?? startKey(args.upload_id.toLowerCase(), choice),
-        quoted_subtotal_minor: args.quoted_subtotal_minor,
-        quoted_currency: args.quoted_currency as Currency,
-        rights_attested: Boolean(args.rights_attested),
-      });
-      return orderView(order);
+      const uploadId = args.upload_id.toLowerCase();
+      const key = args.start_key ?? startKey(uploadId, choice, args.mode);
+      const base = { upload_id: uploadId, expected_revision: 0 as const, quote_id: args.quote_id, country_if_unset: null };
+      const common = { ...base, start_key: key, rights_attested: Boolean(args.rights_attested) };
+      const update = choice.update;
+      if (args.mode === "update" && !update?.base_run_id) {
+        throw new SakytiUsageError("An update needs update.base_run_id from its update offer.");
+      }
+      const start: StartChoice =
+        args.mode === "sample"
+          ? { ...common, mode: "sample" }
+          : args.mode === "full"
+            ? { ...common, mode: "full", restart_line_id: null }
+            : {
+                ...common,
+                mode: "update",
+                action: update!.mode,
+                series_line_id: update!.delivery_line_id,
+                base_run_id: update!.base_run_id!,
+              };
+      const { update: _update, ...inputs } = choice;
+      return orderView(await client.startOrder(args.upload_id, { ...inputs, start }));
     },
   );
 
@@ -524,13 +546,11 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
 function choiceOf(args: {
   target_locales: string[];
-  sample?: boolean | undefined;
   update?: { mode: "complete" | "additions"; delivery_line_id: string; base_run_id?: string | undefined } | undefined;
   glossary_upload_ids?: string[] | undefined;
   reference_upload_ids?: string[] | undefined;
 }): Choice {
   const choice: Choice = { target_locales: args.target_locales };
-  if (args.sample) choice.sample = true;
   if (args.update) {
     choice.update = {
       mode: args.update.mode,

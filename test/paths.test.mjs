@@ -95,12 +95,15 @@ test("keys are stable for the same request and differ for another", () => {
   assert.equal(uploadKey(base), uploadKey({ ...base }));
   assert.notEqual(uploadKey(base), uploadKey({ ...base, path: "web/ui.json" }));
   const choice = { target_locales: ["fr", "de"], update: null };
-  assert.match(startKey("u1", choice), /^st_[0-9a-f]{40}$/);
-  assert.equal(startKey("u1", choice), startKey("u1", { target_locales: ["de", "fr"] }));
-  assert.notEqual(startKey("u1", choice), startKey("u2", choice));
+  assert.match(startKey("u1", choice, "full"), /^st_[0-9a-f]{40}$/);
+  assert.equal(startKey("u1", choice, "full"), startKey("u1", { target_locales: ["fr", "de"] }, "full"));
+  // The first language pays the first-language rate: another order is another priced request.
+  assert.notEqual(startKey("u1", choice, "full"), startKey("u1", { target_locales: ["de", "fr"] }, "full"));
+  assert.notEqual(startKey("u1", choice, "full"), startKey("u1", choice, "sample"));
+  assert.notEqual(startKey("u1", choice, "full"), startKey("u2", choice, "full"));
   assert.notEqual(
-    startKey("u1", { target_locales: ["fr"], update: { mode: "complete", delivery_line_id: "l", base_run_id: "r1" } }),
-    startKey("u1", { target_locales: ["fr"], update: { mode: "complete", delivery_line_id: "l", base_run_id: "r2" } }),
+    startKey("u1", { target_locales: ["fr"], update: { mode: "complete", delivery_line_id: "l", base_run_id: "r1" } }, "update"),
+    startKey("u1", { target_locales: ["fr"], update: { mode: "complete", delivery_line_id: "l", base_run_id: "r2" } }, "update"),
   );
   assert.equal(serverFilename("a\\b\0.json"), "a_b.json");
 });
@@ -115,10 +118,13 @@ test("updates bind only the offer for exactly this upload; everything else is a 
 
   const plans = planUpdates(
     files(
-      [lang("fr", "delivered"), lang("de", "in_progress"), lang("ja", "sample_delivered"), lang("es", "ended"), lang("it", "delivered")],
+      [
+        lang("fr", "delivered"), lang("de", "in_progress"), lang("ja", "sample_delivered"), lang("es", "ended"),
+        lang("it", "delivered"), lang("nl", "awaiting_payment"), lang("sv", "payment_pending"),
+      ],
       [offer("fr"), offer("pt", "u2", "a"), offer("pt", "u2", "b")],
     ),
-    "L", "u2", ["fr", "de", "ja", "es", "pt", "ko", "it"], true,
+    "L", "u2", ["fr", "de", "ja", "es", "pt", "ko", "it", "nl", "sv"], true,
   );
   assert.deepEqual(plans.map((p) => [p.locale, p.action === "update" ? `update ${p.deliveryLineId} ${p.baseRunId}` : p.code]), [
     ["fr", "update line-fr run-fr"],
@@ -128,6 +134,9 @@ test("updates bind only the offer for exactly this upload; everything else is a 
     ["pt", "ambiguous"],
     ["ko", "not_delivered"],
     ["it", "no_offer"],
+    // Unpaid work on the language waits for the buyer, never reads as up to date.
+    ["nl", "payment_pending"],
+    ["sv", "payment_pending"],
   ]);
   // A newer version landed after ours: its offers are not ours to take.
   const stale = planUpdates(files([lang("fr", "delivered")], [offer("fr", "u3")], "u3"), "L", "u2", ["fr"], true);

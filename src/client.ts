@@ -30,11 +30,12 @@ import type {
   QuestionDetail,
   QuestionStatusFilter,
   QuestionSummary,
-  Quote,
+  OfferPlan,
   Run,
   Upload,
   UploadKind,
   Whoami,
+  VerifyReport,
 } from "./types.js";
 
 const TRANSIENT = new Set([429, 502, 503, 504]);
@@ -154,6 +155,19 @@ export class SakytiClient {
     });
   }
 
+  /** The server serializes and replays the content digest in the authenticated workspace. */
+  verify(form: () => FormData, key: string): Promise<VerifyReport> {
+    if (!ATTEMPT_KEY.test(key)) throw new SakytiUsageError("Invalid verification key.");
+    return this.json({
+      method: "POST", path: `${API}/verify`, form, retry: true, slow: true,
+      headers: { "Idempotency-Key": key },
+    });
+  }
+
+  verifyStatus(id: string): Promise<VerifyReport> {
+    return this.json({ method: "GET", path: `${API}/verify/${checkId(id, "audit_id")}`, retry: true });
+  }
+
   // --- uploads ----------------------------------------------------------------------------
 
   /** Store one file; `replayed` when the idempotency key answered an earlier upload (200). */
@@ -197,8 +211,8 @@ export class SakytiClient {
 
   // --- quotes and orders ------------------------------------------------------------------
 
-  /** A price; the server holds nothing. Sent once: it is a POST without a key. */
-  quote(uploadId: string, choice: Choice): Promise<Quote> {
+  /** The offer plan: each candidate priced with its quote_id; nothing is held. Sent once. */
+  quote(uploadId: string, choice: Choice): Promise<OfferPlan> {
     return this.json({
       method: "POST",
       path: `${API}/uploads/${checkId(uploadId, "upload_id")}/quote`,
@@ -207,9 +221,9 @@ export class SakytiClient {
     });
   }
 
-  /** Start the quoted order; the `start_key` makes a retry answer the same order (200). */
+  /** Start a quoted candidate; its `start_key` makes a retry answer the same order (200). */
   async startOrder(uploadId: string, body: OrderBody): Promise<Order> {
-    if (!START_KEY.test(body.start_key)) {
+    if (!START_KEY.test(body.start.start_key)) {
       throw new SakytiUsageError("A start_key is 8 to 48 letters, digits, '-' or '_'.");
     }
     return this.json({
@@ -355,7 +369,9 @@ export class SakytiClient {
         }
         throw new SakytiTransportError(call.method, call.path, transportReason(error));
       }
-      if (TRANSIENT.has(response.status) && attempt < attempts) {
+      // Workspace and service quota refusals cannot clear during a short retry loop.
+      const quota = call.path === `${API}/verify` && response.status === 429 && !response.headers.has("retry-after");
+      if (!quota && TRANSIENT.has(response.status) && attempt < attempts) {
         await response.body?.cancel().catch(() => undefined);
         await this.sleep(this.delay(attempt, response));
         continue;
