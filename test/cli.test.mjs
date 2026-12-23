@@ -737,3 +737,45 @@ test("an order whose answer never arrives is recorded beside the other languages
   assert.deepEqual([de.locales, de.order.status], [["de"], "completed"]);
   assert.equal(fake.orders.size, orderedBefore + 1);
 });
+
+test("init --create run again after every answer was lost finishes the one project it made", async () => {
+  const repo = await scratch({ "ui.json": "Start.\n" });
+  const args = ["init", "--create", "Lost answer", "--source-locale", "en", "ui.json"];
+  const before = fake.projects.size;
+  fake.failNext = [{ method: "POST", pattern: /\/projects$/, status: 503, times: 4, after: true }];
+  assert.equal((await sakyti(repo, args)).status, 1);
+  const again = await sakyti(repo, args);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(fake.projects.size, before + 1);
+  assert.equal(new Set(fake.sent("POST", /\/projects$/).map((r) => r.json.creation_key)).size, 1);
+  const other = await sakyti(await scratch(), args.slice(0, 3)); // another folder is another project
+  assert.equal(other.status, 0, other.stderr);
+  assert.equal(fake.projects.size, before + 2);
+});
+
+test("init --create maps the project it made before a later read fails, and init finishes the job", async () => {
+  const repo = await scratch({ "ui.json": "Start.\n" });
+  const before = fake.projects.size;
+  fake.failNext = [{ method: "GET", pattern: /\/projects\//, status: 503, times: 4 }];
+  const failed = await sakyti(repo, ["init", "--create", "Game", "--target", "fr", "ui.json"]);
+  assert.equal(failed.status, 1, failed.stdout);
+  const saved = JSON.parse(await readFile(join(repo, ".sakyti.json"), "utf8"));
+  assert.ok(fake.projects.has(saved.project_id));
+  assert.deepEqual([saved.target_locales, Object.keys(saved.files)], [["fr"], ["ui.json"]]);
+  const finished = await sakyti(repo, ["init"]);
+  assert.equal(finished.status, 0, finished.stderr);
+  assert.equal(fake.projects.size, before + 1);
+});
+
+test("pull keeps the delivered files when the quality report is down, and says so", async () => {
+  const { repo } = await twoUiFiles();
+  for (const outage of [{ status: 503, times: 12 }, { reset: true, times: 12 }]) {
+    fake.failNext = [{ method: "GET", pattern: /\/report$/, ...outage }];
+    const result = await sakyti(repo, ["pull", "--json", "--out", `out-${outage.status}`, "--out-pattern", "{locale}/{source_dir}/{filename}"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(await readFile(join(repo, `out-${outage.status}`, "fr/web/ui.json"), "utf8"), "fr: Quit the game.\n");
+    assert.equal(result.stderr.match(/were written, but its quality report could not be read/g).length, 3);
+    const { written, deliveries } = JSON.parse(result.stdout);
+    assert.deepEqual([written.length, deliveries.map((d) => d.report)], [3, [null, null, null]]);
+  }
+});

@@ -17,7 +17,7 @@ const report = {
   coverage: { entries_total: 1, agent_entries_read: 0, agent_stop: "mechanical_only" },
   counts: { certain: { target_missing: 1 }, judged: {} },
   top: [{ rank: 1, kind: "target_missing", key: "title", target: "" }],
-  fix_offer: { strings: 1, price_minor: 50, currency: "usd" },
+  fix_offer: { strings: 1, unit: "source_word", source_quantity: 1, free_quantity: 0, price_minor: 50, currency: "usd" },
 };
 
 before(async () => { fake = await startFake(); });
@@ -76,6 +76,22 @@ test("any 429 of the agent review prints mechanical results and exits 3; other r
   fake.route = async () => [403, { code: "verify_email_required", params: {} }];
   assert.equal((await verify(args)).status, 1);
   assert.equal(fake.requests.length, 1);
+});
+
+test("the estimate names what the free allowance covers, and is left out when nothing needs a fix", async () => {
+  const shown = async (offer) => {
+    fake.route = async () => [200, { ...report, fix_offer: { ...report.fix_offer, ...offer } }];
+    const { stdout } = await verify([...args, "--mechanical-only"]);
+    return stdout.split("\n").filter((line) => line.startsWith("Estimated"));
+  };
+  assert.deepEqual(await shown({ strings: 0, source_quantity: 0, price_minor: 0 }), []);
+  assert.deepEqual(await shown({}), ["Estimated fix for 1 string · $0.50"]);
+  assert.deepEqual(await shown({ strings: 3, source_quantity: 40, free_quantity: 40, price_minor: 0 }), [
+    "Estimated fix for 3 strings · $0.00 after 40 words of your free allowance",
+  ]);
+  assert.deepEqual(await shown({ unit: "source_character", source_quantity: 90, free_quantity: 1, price_minor: 134 }), [
+    "Estimated fix for 1 string · $1.34 after 1 character of your free allowance",
+  ]);
 });
 
 test("usage and aggregate byte cap fail before submission", async () => {

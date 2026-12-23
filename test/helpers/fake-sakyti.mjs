@@ -6,7 +6,8 @@
 // first order (200) or `409 start_key_conflict`; a Start must name a candidate of the current
 // offer plan by mode and quote_id, else `409 quote_changed`; a Start on an upload with open findings
 // is `409 open_findings` unless it carries `allow_warnings`; an order whose request leaves an
-// attachment list out takes the project's active ones.
+// attachment list out takes the project's active ones; a repeated creation_key answers the first
+// project (201) or `409 creation_key_conflict`.
 // Every request is recorded, so tests assert on what the client actually sent.
 
 import { createHash, randomUUID } from "node:crypto";
@@ -19,6 +20,7 @@ export class FakeSakyti {
   constructor() {
     this.requests = [];
     this.projects = new Map();
+    this.creations = new Map(); // creation_key -> {asked, project}
     this.uploads = new Map();
     this.attempts = new Map(); // idempotency key -> {fingerprint, uploadId}
     this.series = new Map(); // `${lineage}|${locale}` -> {state, seriesId, baseRunId, deliveryId, uploadId}
@@ -467,7 +469,12 @@ export class FakeSakyti {
     }
     if (method === "GET" && path === "/api/v1/projects") return [200, [...this.projects.values()]];
     if (method === "POST" && path === "/api/v1/projects") {
-      const p = this.project(record.json.name);
+      const { creation_key: key, name } = record.json;
+      const asked = JSON.stringify(record.json);
+      const prior = key ? this.creations.get(key) : undefined;
+      if (prior) return prior.asked === asked ? [201, prior.project] : err(409, "creation_key_conflict", {}, "creation_key");
+      const p = this.project(name);
+      if (key) this.creations.set(key, { asked, project: p });
       return [201, p];
     }
     if ((m = path.match(/^\/api\/v1\/projects\/([^/]+)$/)) && method === "GET") {

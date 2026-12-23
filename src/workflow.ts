@@ -586,6 +586,8 @@ export interface PullResult {
     checks: { code: string; ok: boolean }[];
     has_exceptions: boolean;
   } | null;
+  /** Why the version's quality report could not be read, its files written all the same; else null. */
+  report_error: string | null;
 }
 
 export interface PatternValues {
@@ -658,7 +660,8 @@ export interface PullOptions {
  * Every destination is resolved before any byte is written, and its canonical path must be
  * exactly the path the pattern rendered for this file and language: a symlinked folder or file on
  * the way that leads anywhere else, inside the root or outside it, is refused. Every file's
- * checksum is verified before it is written, and a refusal of any file writes none of them.
+ * checksum is verified before it is written, and a refusal of any file writes none of them. The
+ * quality report is read after the files are written: when it cannot be, the version still stands.
  */
 export async function pullDelivery(client: SakytiClient, deliveryId: string, options: PullOptions): Promise<PullResult> {
   checkPattern(options.pattern);
@@ -708,6 +711,7 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
   }
 
   let report: PullResult["report"] = null;
+  let reportError: string | null = null;
   try {
     const full: DeliveryReport = await client.deliveryReport(detail.id);
     report = {
@@ -720,7 +724,8 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
       has_exceptions: detail.has_exceptions,
     };
   } catch (error) {
-    if (!(error instanceof SakytiApiError) || error.status !== 404) throw error;
+    if (!(error instanceof SakytiApiError) && !(error instanceof SakytiTransportError)) throw error;
+    if (!(error instanceof SakytiApiError) || error.status !== 404) reportError = error.message;
   }
   return {
     delivery: {
@@ -733,5 +738,6 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
     },
     written,
     report,
+    report_error: reportError,
   };
 }

@@ -407,5 +407,13 @@ export interface VerifyReport {
   counts: { certain: Record<string, number>; judged: Record<string, number> };
   flagged_entries: number;
   top: Array<{ rank: number; key: string; kind: string; source: string; target: string }>;
-  fix_offer: { strings: number; price_minor: number; currency: string };
+  fix_offer: {
+    strings: number;
+    unit: "source_word" | "source_character";
+    /** The words or characters of the fix, and how many of them the free allowance covers. */
+    source_quantity: number;
+    free_quantity: number;
+    price_minor: number;
+    currency: string;
+  };
 }

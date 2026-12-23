@@ -117,8 +117,8 @@ sakyti verify ui.csv --source-column English --target-column French --target-loc
 ```
 
 Use a key that is not limited to selected projects: `read` is enough for `--mechanical-only`, and `--agent` also
-needs `write`. Verify accepts up to 300 strings and 256 KiB
-including upload overhead. The report includes counts, up to 20 findings with excerpts from the
+needs `write`. Verify accepts up to 300 strings and 256 KiB of
+files. The report includes counts, up to 20 findings with excerpts from the
 uploaded files, agent coverage and a fix estimate. It creates no order or translated file.
 
 Outside CI the default includes an agent review. CI runs structural checks unless you pass

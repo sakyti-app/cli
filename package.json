@@ -1,8 +1,8 @@
 {
   "name": "@sakyti/cli",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "mcpName": "com.sakyti/localize",
-  "description": "Official Sakyti localization CLI and stdio MCP server (12 tools) for games and software across 12 string formats.",
+  "description": "Sakyti localization from your terminal, your coding agent (MCP) and CI.",
   "homepage": "https://sakyti.com/agents",
   "repository": {
     "type": "git",
@@ -25,18 +25,7 @@
     "xliff",
     "gettext",
     "cli",
-    "sakyti",
-    "mcp-server",
-    "claude-code",
-    "cursor",
-    "codex",
-    "l10n",
-    "game-localization",
-    "japanese",
-    "json",
-    "po",
-    "strings",
-    "srt"
+    "sakyti"
   ],
   "license": "MIT",
   "type": "module",
@@ -52,9 +41,7 @@
     "dist",
     "skill",
     "README.md",
-    "LICENSE",
-    "skills",
-    ".mcp.json"
+    "LICENSE"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -70,6 +57,5 @@
   "devDependencies": {
     "@types/node": "20.19.43",
     "typescript": "5.9.3"
-  },
-  "author": "Sakyti <hello@sakyti.com> (https://sakyti.com)"
+  }
 }

@@ -5,8 +5,9 @@
  * Retries: a transient answer (429, 502, 503, 504) or a connection lost before the end of the
  * answer's body is retried only where a repeat cannot do the work twice: GET and HEAD; a quote,
  * which holds and changes nothing; an upload sent with an `Idempotency-Key` (the server answers the
- * first upload again, 200); and an order, whose required `start_key` makes the server answer the
- * same order again (200). Every other POST is sent once: Checkout, an answer and an upload
+ * first upload again, 200); a project created with a `creation_key` (the server answers the first
+ * project again); and an order, whose required `start_key` makes the server answer the same order
+ * again (200). Every other POST is sent once: Checkout, an answer, and an upload or a project
  * without a key.
  *
  * Every id interpolated into a path is checked to be a UUID first, so a value a caller or an
@@ -138,8 +139,9 @@ export class SakytiClient {
     return this.json({ method: "GET", path: `${API}/projects`, retry: true });
   }
 
+  /** Create a project; its `creation_key` makes a repeat answer the project the first call made. */
   createProject(body: NewProject): Promise<Project> {
-    return this.json({ method: "POST", path: `${API}/projects`, json: body, retry: false });
+    return this.json({ method: "POST", path: `${API}/projects`, json: body, retry: Boolean(body.creation_key) });
   }
 
   getProject(projectId: string): Promise<ProjectDetail> {

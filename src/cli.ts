@@ -28,7 +28,7 @@ import {
 } from "./manifest.js";
 import { canonicalSource, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
 import { runMcpServer } from "./server.js";
-import type { ProjectFiles } from "./types.js";
+import type { ProjectFiles, VerifyReport } from "./types.js";
 import { USER_AGENT, VERSION } from "./version.js";
 import {
   checkPattern,
@@ -273,12 +273,24 @@ async function verify(io: Io, values: Values, files: string[]): Promise<number> 
       io.out(`${kind} ${count}`);
     }
     for (const item of report.top) io.out(`${item.rank}. ${item.kind} ${JSON.stringify(item.key)} ${JSON.stringify(item.target)}`);
-    io.out(`Estimated fix for ${offer.strings} ${offer.strings === 1 ? "string" : "strings"} · ${formatMoney(offer.price_minor, offer.currency)}`);
+    if (offer.strings) io.out(fixLine(offer));
   }
   if (report.status === "queued") io.err(`Audit ${report.audit_id} is still queued. Repeat verify to resume.`);
   if (quota || report.status === "queued") return 3;
   if (fail === "none") return 0;
   return Object.values(report.counts.certain).some(Boolean) || (fail === "any" && report.flagged_entries > 0) ? 1 : 0;
+}
+
+/** The estimate in the portal's words: the price, and what of the free allowance it already counts. */
+function fixLine(offer: VerifyReport["fix_offer"]): string {
+  const unit = offer.unit === "source_character" ? "character" : "word";
+  const free = offer.free_quantity ? ` after ${describeQuantities({ [unit]: offer.free_quantity })} of your free allowance` : "";
+  return `Estimated fix for ${offer.strings} ${offer.strings === 1 ? "string" : "strings"} · ${formatMoney(offer.price_minor, offer.currency)}${free}`;
+}
+
+/** One key per folder, name and source language: `init --create` run again answers the same project. */
+function creationKey(root: string, name: string, sourceLocale: string | null): string {
+  return `init_${sha256Hex(new TextEncoder().encode(JSON.stringify([root, name, sourceLocale]))).slice(0, 40)}`;
 }
 
 async function init(io: Io, values: Values, files: string[]): Promise<number> {
@@ -312,7 +324,7 @@ async function initLocked(io: Io, values: Values, files: string[], context: Init
     if (values.project && values.project.toLowerCase() !== repo.manifest.project_id) {
       usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
     }
-    if (values.create) usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
+    if (values.create) usage(`${repo.path} already maps project ${repo.manifest.project_id}; run \`sakyti init\` without --create to refresh it.`);
   } else {
     let projectId = values.project;
     for (const arg of files) await argPath({ root }, arg);
@@ -321,6 +333,7 @@ async function initLocked(io: Io, values: Values, files: string[], context: Init
         name: values.create,
         kind: "text",
         source_locale: sourceLocale,
+        creation_key: creationKey(root, values.create, sourceLocale),
       });
       projectId = created.id;
       io.err(`created project ${created.name} (${created.id})`);
@@ -332,8 +345,6 @@ async function initLocked(io: Io, values: Values, files: string[], context: Init
       manifest: { project_id: projectId.toLowerCase(), target_locales: [], out_pattern: null, files: {} },
     };
   }
-  const project = await api.getProject(repo.manifest.project_id);
-  repo.manifest.project_id = project.id;
   if (targets) repo.manifest.target_locales = targets;
   if (outPattern) repo.manifest.out_pattern = outPattern;
 
@@ -345,6 +356,11 @@ async function initLocked(io: Io, values: Values, files: string[], context: Init
       added.push(rel);
     }
   }
+  // A project just created is mapped before anything else is asked, so a refusal below leaves a
+  // mapping that `sakyti init` finishes, never a project no repository names.
+  if (values.create) await locked.save(repo.manifest);
+  const project = await api.getProject(repo.manifest.project_id);
+  repo.manifest.project_id = project.id;
   const pages = await api.projectFiles(project.id);
   for (const pair of values.map ?? []) {
     const [arg, lineage] = pair.split("=");
@@ -646,6 +662,9 @@ async function pull(io: Io, values: Values, ids: string[]): Promise<number> {
         written.push(...result.written.map((rel) => (isInside(repo.root, join(root, rel)) ? toRel(repo.root, join(root, rel)) : join(root, rel))));
       }
     }
+  }
+  for (const { delivery, report_error: reason } of pulled) {
+    if (reason) io.err(`warning: the files of delivery ${delivery.id} were written, but its quality report could not be read: ${reason}`);
   }
   if (io.json) {
     io.out(JSON.stringify({ written, deliveries: pulled }, null, 2));

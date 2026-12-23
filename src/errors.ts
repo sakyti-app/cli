@@ -105,7 +105,9 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   checksum_mismatch: () => "The stored file differs from the one that was checked. Upload it again.",
   source_locale_required: () => "Sakyti does not know this file's source language. Set the project's source language in the portal, then retry.",
   target_equals_source: () => "A target language is the same as the source language. Remove it from the targets.",
-  invalid_targets: () => "The target languages are missing, repeated or not supported. Check the list.",
+  invalid_targets: () => "The target languages are missing or repeated. Check the list.",
+  unsupported_locale: () =>
+    "Sakyti does not translate into one of these languages. Name the script or region where one is needed: zh-Hans or zh-Hant, pt-BR or pt-PT.",
   duplicate_upload: () => "The same upload is listed more than once as a glossary or reference. List it once.",
   no_pages_selected: () => "No page is selected. Choose at least one page.",
   currency_locked: (params) => `The workspace is already billed in ${params.currency ?? "another currency"}; order in that currency.`,
@@ -118,7 +120,7 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   no_scope: () => "This file must be checked again before it can be ordered. Upload it again.",
   role_forbidden: () => "Your role, or this key's limit to selected projects, does not allow this. Use a key for all projects, or ask a workspace owner.",
   conflict: () => "Another request changed the same thing at the same time. Retry.",
-  payload_too_large: () => "Verify accepts at most 256 KiB per audit, upload overhead included. Send a smaller file.",
+  payload_too_large: () => "Verify accepts at most 256 KiB of files per audit. Send a smaller file.",
   request_timeout: () => "The upload took too long to arrive. Retry.",
   rate_limited_burst: (params) =>
     `Too many checks in a short time. Retry${params.retry_after_seconds !== undefined ? ` in ${params.retry_after_seconds} seconds` : " later"}.`,
