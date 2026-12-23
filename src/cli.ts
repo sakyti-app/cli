@@ -3,8 +3,8 @@
  * The `sakyti` CLI (also the package's `cli` bin, so `npx @sakyti/cli <command>` runs it).
  *
  * Exit status: 0 done; 1 refused by the API or by a local check; 2 bad arguments; 3 done in part,
- * with something that needs the developer (a language not updated, a rejected file, a check or
- * run still going).
+ * with something that needs the developer (a language not updated, a rejected file, open findings,
+ * a check or run still going). With `--json` every status but a usage error's prints one document.
  */
 
 import { randomUUID } from "node:crypto";
@@ -14,17 +14,19 @@ import { parseArgs } from "node:util";
 
 import { SakytiClient } from "./client.js";
 import { resolveCredentials } from "./config.js";
-import { SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { ManifestLockError, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import {
   checkLocale,
   findManifest,
   MANIFEST_NAME,
   readManifestIn,
-  serializeManifest,
+  saveMapping,
+  withManifestLock,
   type FileMapping,
+  type LockedManifest,
   type Manifest,
 } from "./manifest.js";
-import { canonicalSource, isInside, protectedReason, toRel, UnsafePathError, writeInside } from "./paths.js";
+import { canonicalSource, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
 import { runMcpServer } from "./server.js";
 import type { ProjectFiles } from "./types.js";
 import { USER_AGENT, VERSION } from "./version.js";
@@ -37,6 +39,7 @@ import {
   quantities,
   sha256Hex,
   type LocaleResult,
+  type PushOptions,
   type PushResult,
 } from "./workflow.js";
 
@@ -55,6 +58,7 @@ Commands:
   push [files...]             Upload changed files and order their localization
         --target <fr,de>  --mode update|full  --update-mode complete|additions
         --sample  --rights-attested  --wait-seconds <n>
+        --allow-warnings            Order even when the file check left findings open
   status                      The project's files, languages and update offers
   orders <order_id...>        Orders and their runs  [--checkout]
   questions                   Sakyti's questions  [--status open|resolved|all] [--limit <n>]
@@ -65,6 +69,9 @@ Commands:
 Options: --json (machine-readable output), --help, --version
 Environment: SAKYTI_API_KEY, SAKYTI_BASE_URL (default https://app.sakyti.com)
 Patterns: {locale}, {filename} (the delivered file's name), {source_dir}, {source_name}
+  With {locale} in a folder a file keeps its source name (locales/ja/ui.json), else ui.ja.json.
+--update-mode additions: the file holds only new and changed entries. XLIFF, PO, CSV, TSV, XLSX,
+  XML and JSON lists of records take it; key-value JSON, .strings, TXT, SRT, DOCX and ZIP do not.
 `;
 
 const DEFAULT_PULL_PATTERN = "sakyti/{locale}/{source_dir}/{filename}";
@@ -102,6 +109,7 @@ const OPTIONS = {
   "update-mode": { type: "string" },
   sample: { type: "boolean" },
   "rights-attested": { type: "boolean" },
+  "allow-warnings": { type: "boolean" },
   "wait-seconds": { type: "string" },
   checkout: { type: "boolean" },
   status: { type: "string" },
@@ -112,6 +120,18 @@ const OPTIONS = {
 } as const;
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
+
+/** What ends a command with status 1: a refusal, no whole answer, an unsafe path, or a held lock. */
+type Failure = SakytiApiError | SakytiTransportError | UnsafePathError | ManifestLockError;
+
+function isFailure(error: unknown): error is Failure {
+  return [SakytiApiError, SakytiTransportError, UnsafePathError, ManifestLockError].some((kind) => error instanceof kind);
+}
+
+function failureJson(error: Failure): Record<string, unknown> {
+  if (error instanceof SakytiApiError || error instanceof SakytiTransportError) return error.toJSON();
+  return { code: error instanceof UnsafePathError ? "unsafe_path" : "mapping_locked", message: error.message };
+}
 
 function usage(message: string): never {
   throw new SakytiUsageError(message);
@@ -150,11 +170,6 @@ async function loadRepo(io: Io): Promise<Repo> {
     else if (key === "base_url") io.err(`warning: ${MANIFEST_NAME} names a base_url; it is ignored (set SAKYTI_BASE_URL instead).`);
   }
   return { root, path: join(root, MANIFEST_NAME), manifest: parsed.manifest };
-}
-
-/** Written inside the repository root only, never through a symlink (`paths.writeInside`). */
-async function saveRepo(repo: Repo): Promise<void> {
-  await writeInside(repo.root, MANIFEST_NAME, new TextEncoder().encode(serializeManifest(repo.manifest)));
 }
 
 /**
@@ -274,15 +289,31 @@ async function init(io: Io, values: Values, files: string[]): Promise<number> {
   if (values.create && values.map) usage("--map names files of an existing project; it cannot be combined with --create.");
   const api = await client();
   const found = await findManifest(process.cwd());
+  const root = await realpath(found ? dirname(found) : process.cwd());
+  // From the read of the mapping to its write, so another command's files are never dropped, and
+  // two first runs in one folder never make two projects.
+  return withManifestLock(root, (locked) => initLocked(io, values, files, { api, root, locked, targets, outPattern, sourceLocale }));
+}
+
+interface InitContext {
+  api: SakytiClient;
+  root: string;
+  locked: LockedManifest;
+  targets: string[] | null;
+  outPattern: string | null;
+  sourceLocale: string | null;
+}
+
+async function initLocked(io: Io, values: Values, files: string[], context: InitContext): Promise<number> {
+  const { api, root, locked, targets, outPattern, sourceLocale } = context;
   let repo: Repo;
-  if (found) {
+  if (await findManifest(process.cwd())) {
     repo = await loadRepo(io);
     if (values.project && values.project.toLowerCase() !== repo.manifest.project_id) {
       usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
     }
     if (values.create) usage(`${repo.path} already maps project ${repo.manifest.project_id}.`);
   } else {
-    const root = await realpath(process.cwd());
     let projectId = values.project;
     for (const arg of files) await argPath({ root }, arg);
     if (values.create) {
@@ -357,7 +388,7 @@ async function init(io: Io, values: Values, files: string[]): Promise<number> {
       notes.push(`${rel}: ${matches.length} uploaded files have the same content; map it with --map ${rel}=<lineage_upload_id>`);
     }
   }
-  await saveRepo(repo);
+  await locked.save(repo.manifest);
   if (io.json) {
     io.out(JSON.stringify({ manifest: repo.path, project_id: project.id, added, notes, files: repo.manifest.files }, null, 2));
     return 0;
@@ -417,49 +448,67 @@ async function push(io: Io, values: Values, files: string[]): Promise<number> {
   if (!paths.length) usage(`No files to push: list them, or add them with \`sakyti init <files>\`.`);
 
   const results: PushResult[] = [];
+  let stopped: Failure | null = null;
   for (const rel of [...new Set(paths)]) {
-    const real = await repoFile(repo, rel);
-    const mapping: FileMapping | null = repo.manifest.files[rel] ?? null;
-    const others = new Set(
-      Object.entries(repo.manifest.files)
-        .filter(([path, entry]) => path !== rel && entry.lineage_upload_id)
-        .map(([, entry]) => entry.lineage_upload_id as string),
-    );
-    const result = await pushFile(
-      { client: api, projectId: repo.manifest.project_id, mappedLineages: others },
-      rel,
-      new Uint8Array(await readFile(real)),
-      mapping?.lineage_upload_id ? mapping : null,
-      {
+    try {
+      const result = await pushOne(repo, api, rel, {
         locales: targets,
         mode,
         updateMode,
         sample,
         rightsAttested: Boolean(values["rights-attested"]),
-        glossaryUploadIds: [],
-        referenceUploadIds: [],
+        allowWarnings: Boolean(values["allow-warnings"]),
         waitMs: seconds(values["wait-seconds"], 600) * 1000,
-      },
-    );
-    if (result.mapping) {
-      repo.manifest.files[rel] = result.mapping;
-      await saveRepo(repo);
-    }
-    results.push(result);
-    if (!io.json) {
-      const upload = result.upload;
-      const size = upload?.quantity !== null && upload?.quantity !== undefined ? ` (${upload.quantity} ${upload.quantity_unit ?? "units"})` : "";
-      if (result.refusal) io.out(`${rel}: ${result.outcome}: ${result.refusal.message}`);
-      else if (result.outcome === "unchanged") io.out(`${rel}: unchanged since version ${upload?.id}${size}`);
-      else io.out(`${rel}: version ${upload?.id} accepted${size}`);
-      for (const line of result.results) io.out(localeLine(line));
-      if (!result.refusal && !result.results.length && targets.length === 0 && result.outcome !== "unchanged") {
-        io.out("  no target languages: pass --target or set target_locales with `sakyti init --target`");
+      });
+      results.push(result);
+      if (!io.json) printPush(io, result, targets.length > 0);
+      if (result.mapping) {
+        repo.manifest.files[rel] = result.mapping;
+        await saveMapping(repo.root, rel, result.mapping);
       }
+    } catch (error) {
+      if (!isFailure(error)) throw error;
+      stopped = error; // what was pushed before it is still reported
+      break;
     }
   }
-  if (io.json) io.out(JSON.stringify({ project_id: repo.manifest.project_id, results }, null, 2));
+  if (io.json) {
+    io.out(JSON.stringify({ project_id: repo.manifest.project_id, results, ...(stopped ? { error: failureJson(stopped) } : {}) }, null, 2));
+  }
+  if (stopped) {
+    io.err(`sakyti: ${stopped.message}`);
+    return 1;
+  }
   return results.some(needsAttention) ? 3 : 0;
+}
+
+async function pushOne(repo: Repo, api: SakytiClient, rel: string, options: PushOptions): Promise<PushResult> {
+  const real = await repoFile(repo, rel);
+  const mapping: FileMapping | null = repo.manifest.files[rel] ?? null;
+  const others = new Set(
+    Object.entries(repo.manifest.files)
+      .filter(([path, entry]) => path !== rel && entry.lineage_upload_id)
+      .map(([, entry]) => entry.lineage_upload_id as string),
+  );
+  return pushFile(
+    { client: api, projectId: repo.manifest.project_id, mappedLineages: others },
+    rel,
+    new Uint8Array(await readFile(real)),
+    mapping?.lineage_upload_id ? mapping : null,
+    options,
+  );
+}
+
+function printPush(io: Io, result: PushResult, targeted: boolean): void {
+  const { path: rel, upload } = result;
+  const size = upload?.quantity !== null && upload?.quantity !== undefined ? ` (${upload.quantity} ${upload.quantity_unit ?? "units"})` : "";
+  if (result.refusal) io.out(`${rel}: ${result.outcome}: ${result.refusal.message}`);
+  else if (result.outcome === "unchanged") io.out(`${rel}: unchanged since version ${upload?.id}${size}`);
+  else io.out(`${rel}: version ${upload?.id} accepted${size}`);
+  for (const line of result.results) io.out(localeLine(line));
+  if (!result.refusal && !result.results.length && !targeted && result.outcome !== "unchanged") {
+    io.out("  no target languages: pass --target or set target_locales with `sakyti init --target`");
+  }
 }
 
 async function status(io: Io): Promise<number> {
@@ -575,8 +624,9 @@ async function pull(io: Io, values: Values, ids: string[]): Promise<number> {
       await mkdir(outDir, { recursive: true });
       root = await realpath(outDir);
     }
-    // A delivered file never overwrites a mapped source file.
-    const claimed = new Set(root === repo.root ? Object.keys(repo.manifest.files) : []);
+    // A delivered file never overwrites a mapped source file, wherever `--out` points.
+    const sources = Object.keys(repo.manifest.files).map((path) => join(repo.root, path));
+    const claimed = new Set(sources.filter((path) => isInside(root, path)).map((path) => toRel(root, path)));
     const files = await api.projectFiles(repo.manifest.project_id);
     const paths = lineagePaths(repo.manifest);
     for (const source of files.sources) {
@@ -664,8 +714,8 @@ export async function main(argv: string[], io: Io): Promise<number> {
     }
   } catch (error) {
     if (error instanceof Exit) return error.status;
-    if (error instanceof SakytiApiError || error instanceof SakytiTransportError || error instanceof UnsafePathError) {
-      if (io.json) io.out(JSON.stringify({ error: error instanceof SakytiApiError ? error.toJSON() : { message: error.message } }, null, 2));
+    if (isFailure(error)) {
+      if (io.json) io.out(JSON.stringify({ error: failureJson(error) }, null, 2));
       io.err(`sakyti: ${error.message}`);
       return 1;
     }

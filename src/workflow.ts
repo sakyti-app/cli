@@ -13,12 +13,14 @@
  *    stale, ambiguous, never delivered, sample only, ended) and is never ordered at full price.
  *    A full order is placed only for a file no mapping names, and only when the project has no
  *    unmapped source of the same name, or when the caller asks for `full` explicitly.
+ * 4. Nothing is ordered on a version whose file check left findings open, unless the caller allows
+ *    warnings. The accepted upload keeps its mapping, so the order can follow later.
  */
 
 import { createHash } from "node:crypto";
 
 import type { SakytiClient } from "./client.js";
-import { hintOf, SakytiApiError, SakytiUsageError } from "./errors.js";
+import { hintOf, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import type { FileMapping } from "./manifest.js";
 import { commitWrite, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
 import {
@@ -144,9 +146,21 @@ export function pick(plan: OfferPlan, wanted: Wanted): Picked {
 }
 
 /** The Start of a candidate, by its own mode and quote id. */
-export function startOf(uploadId: string, candidate: Candidate, key: string, rightsAttested: boolean): StartChoice {
-  const base = { upload_id: uploadId, expected_revision: 0 as const, quote_id: candidate.quote_id, country_if_unset: null };
-  const common = { ...base, start_key: key, rights_attested: rightsAttested };
+export function startOf(
+  uploadId: string,
+  candidate: Candidate,
+  key: string,
+  consent: Pick<PushOptions, "rightsAttested" | "allowWarnings">,
+): StartChoice {
+  const common = {
+    upload_id: uploadId,
+    expected_revision: 0 as const,
+    quote_id: candidate.quote_id,
+    country_if_unset: null,
+    start_key: key,
+    rights_attested: consent.rightsAttested,
+    ...(consent.allowWarnings ? { allow_warnings: true as const } : {}),
+  };
   if (candidate.mode === "sample") return { ...common, mode: "sample" };
   if (candidate.mode === "full") return { ...common, mode: "full", restart_line_id: candidate.restart_line_id };
   const { action, series_line_id, base_run_id } = candidate;
@@ -284,8 +298,11 @@ export interface PushOptions {
   updateMode: UpdateMode;
   sample: boolean;
   rightsAttested: boolean;
-  glossaryUploadIds: string[];
-  referenceUploadIds: string[];
+  /** Order even when the file check left findings open on this version. */
+  allowWarnings?: boolean;
+  /** Exactly these attachments; when unset, the server attaches the project's active ones. */
+  glossaryUploadIds?: string[];
+  referenceUploadIds?: string[];
   waitMs: number;
 }
 
@@ -307,6 +324,7 @@ export interface LocaleResult {
   /** The candidate of `quote` this action started. */
   candidate?: Candidate;
   order?: Order;
+  /** The refusal; `status` 0 and code `no_answer` when no whole answer arrived. */
   error?: { status: number; code: string; hint: string; params: Record<string, string | number> };
   /**
    * Set when the server committed the order but a later step failed: Stripe Checkout, after a paid
@@ -320,7 +338,7 @@ export interface PushResult {
   path: string;
   outcome: PushOutcome;
   upload: Upload | null;
-  /** The mapping to store for this path once the upload was accepted. */
+  /** The mapping to store for this path once the upload was accepted, ordered or not. */
   mapping: FileMapping | null;
   refusal: { code: string; message: string } | null;
   results: LocaleResult[];
@@ -335,7 +353,7 @@ async function order(
   uploadId: string,
   choice: Choice,
   action: Exclude<LocaleResult["action"], "skip">,
-  rightsAttested: boolean,
+  options: PushOptions,
 ): Promise<LocaleResult> {
   const result: LocaleResult = { locales: choice.target_locales, action };
   try {
@@ -350,9 +368,14 @@ async function order(
     result.candidate = picked.candidate;
     const { update: _update, ...inputs } = choice;
     const key = startKey(uploadId, choice, action);
-    const start = startOf(uploadId, picked.candidate, key, rightsAttested);
+    const start = startOf(uploadId, picked.candidate, key, options);
     result.order = await ctx.client.startOrder(uploadId, { ...inputs, start });
   } catch (error) {
+    if (error instanceof SakytiTransportError) {
+      // Recorded like a refusal, so what was already ordered for other languages is still reported.
+      result.error = { status: 0, code: "no_answer", hint: `${error.message}. ${error.hint}`, params: {} };
+      return result;
+    }
     if (!(error instanceof SakytiApiError)) throw error;
     result.error = { status: error.status, code: error.code, hint: error.hint, params: error.params };
     const { order_id: orderId, payment_id: paymentId } = error.params;
@@ -361,7 +384,7 @@ async function order(
       try {
         result.order = await ctx.client.getOrder(orderId);
       } catch (lookup) {
-        if (!(lookup instanceof SakytiApiError)) throw lookup;
+        if (!(lookup instanceof SakytiApiError || lookup instanceof SakytiTransportError)) throw lookup;
       }
     }
   }
@@ -468,10 +491,12 @@ export async function pushFile(
 
   const newMapping: FileMapping = { lineage_upload_id: upload.lineage_upload_id, latest_upload_id: upload.id };
   const attachments = {
-    glossary_upload_ids: options.glossaryUploadIds,
-    reference_upload_ids: options.referenceUploadIds,
+    ...(options.glossaryUploadIds ? { glossary_upload_ids: options.glossaryUploadIds } : {}),
+    ...(options.referenceUploadIds ? { reference_upload_ids: options.referenceUploadIds } : {}),
   };
   const results: LocaleResult[] = [];
+  const held = upload.open_finding_count > 0 && !options.allowWarnings;
+  let withheld = false;
 
   if (lineage && options.mode === "update") {
     // B5: the offers exist only once this version is accepted, so read them now.
@@ -484,16 +509,42 @@ export async function pushFile(
         results.push({ locales: [plan.locale], action: "skip", code: plan.code, message: plan.message });
         continue;
       }
+      if (held) {
+        withheld = true;
+        continue;
+      }
       const choice: Choice = {
         target_locales: [plan.locale],
         update: { mode: options.updateMode, delivery_line_id: plan.deliveryLineId, base_run_id: plan.baseRunId },
         ...attachments,
       };
-      results.push(await order(ctx, upload.id, choice, "update", options.rightsAttested));
+      results.push(await order(ctx, upload.id, choice, "update", options));
     }
   } else if (options.locales.length && (fresh || options.mode === "full")) {
-    const choice: Choice = { target_locales: [...options.locales], ...attachments };
-    results.push(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options.rightsAttested));
+    if (held) {
+      withheld = true;
+    } else {
+      const choice: Choice = { target_locales: [...options.locales], ...attachments };
+      results.push(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options));
+    }
+  }
+
+  if (withheld) {
+    const count = upload.open_finding_count;
+    // A file without a lineage has one from now on, so ordering it later is an explicit full order.
+    const kind = options.sample
+      ? " --sample"
+      : lineage && options.mode === "update"
+        ? options.updateMode === "additions"
+          ? " --update-mode additions"
+          : ""
+        : " --mode full";
+    const again = `sakyti push ${path}${kind}${options.locales.length ? ` --target ${options.locales.join(",")}` : ""}`;
+    const message =
+      `the file check left ${count} open finding${count === 1 ? "" : "s"}, so nothing was ordered. ` +
+      `Resolve ${count === 1 ? "it" : "them"} in the portal (${client.portalProjectUrl(projectId)}), then run \`${again}\`; ` +
+      `or order anyway with \`${again} --allow-warnings\`.`;
+    return { path, outcome: "refused", upload, mapping: newMapping, refusal: { code: "open_findings", message }, results };
   }
 
   const orderedAny = results.some((r) => r.order);
@@ -561,6 +612,24 @@ export function checkPattern(pattern: string): string {
   return pattern;
 }
 
+/**
+ * The name `{filename}` stands for. The server names a delivered file for its language (`ui.txt` in
+ * `ja` is delivered as `ui.ja.txt`). Where a folder of the pattern already names the language, the
+ * file keeps its source name instead: `locales/ja/ui.txt`. A name the server left as uploaded
+ * (`ui.ja.txt` delivered in `ja`) is the client's own and stays.
+ */
+export function pulledName(pattern: string, name: string, locale: string, sourceFilename: string | null): string {
+  const folders = pattern.split("/").slice(0, -1);
+  if (name === sourceFilename || !folders.some((folder) => folder.includes("{locale}"))) return name;
+  const file = name.slice(name.lastIndexOf("/") + 1);
+  const dot = file.lastIndexOf(".");
+  const suffixed = `.${locale}`;
+  const extension = file.endsWith(suffixed) ? "" : dot > 0 ? file.slice(dot) : "";
+  const stem = file.slice(0, file.length - extension.length);
+  if (!stem.endsWith(suffixed) || stem.length === suffixed.length) return name;
+  return name.slice(0, name.length - file.length) + stem.slice(0, -suffixed.length) + extension;
+}
+
 /** The repository-relative destination of one delivered file. */
 export function renderPattern(pattern: string, filename: string, values: PatternValues): string {
   relativeSegments(filename);
@@ -604,7 +673,7 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
   for (const file of detail.files) {
     let rel: string;
     try {
-      rel = renderPattern(options.pattern, file.name, values);
+      rel = renderPattern(options.pattern, pulledName(options.pattern, file.name, detail.target_locale, detail.source_filename), values);
     } catch (error) {
       if (error instanceof UnsafePathError) {
         throw new UnsafePathError(file.name, `the delivered file name is unsafe (${error.reason})`);

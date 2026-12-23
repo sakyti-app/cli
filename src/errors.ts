@@ -80,6 +80,62 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   stripe_unavailable: () => "Stripe Checkout is unavailable right now. Retry later.",
   payment_refused: () => "Stripe refused to open Checkout for this payment.",
   authorization_pending: () => "This order's payment is still being authorized; check the order again later.",
+  open_findings: (params) =>
+    `The file check left ${typeof params.open_finding_count === "number" ? params.open_finding_count : "one or more"} ` +
+    "finding(s) on this file open. Resolve them in the portal, or order anyway with `sakyti push --allow-warnings`.",
+  additions_unsupported: () =>
+    "This file cannot take an additions-only update: that needs a row or entry format (XLIFF, PO, CSV, TSV, XLSX, " +
+    "XML, or JSON that is a list of records) on both versions. Push the whole file with --update-mode complete.",
+  source_is_glossary: () =>
+    "This project uses this same file as a glossary, so it cannot be ordered as a source. Push the file that holds " +
+    "the strings to translate, or remove the glossary in the portal.",
+  unpriced: () => "The file check found no billable text in this file, so there is nothing to order. Check that it holds source strings.",
+  unavailable: () => "The Sakyti service is unavailable right now. Retry later.",
+  overloaded: () => "Sakyti is handling too many requests right now. Retry in a few seconds.",
+  artifact_unavailable: () => "The stored file cannot be read right now. Retry later; if it keeps failing, contact Sakyti support.",
+  upload_not_ready: () => "This upload's file check has not accepted it. Wait for the check to end, then retry.",
+  upload_superseded: () => "A newer version of this file was uploaded. Run `sakyti init` to refresh the mapping, then push again.",
+  update_active: () => "An update of this file and language is already in progress or waiting for payment. Finish it first.",
+  already_delivered: () =>
+    "This version is already delivered in one of the languages asked for. Remove that language, or push a changed file to update it.",
+  selection_changed: () => "What can be ordered changed since the quote. Quote again.",
+  draft_incomplete: () => "The order is missing a choice it needs. Quote again with the target languages.",
+  order_changed: () => "The order changed since it was read. Read it again, then retry.",
+  order_inactive: () => "This order is no longer open.",
+  checksum_mismatch: () => "The stored file differs from the one that was checked. Upload it again.",
+  source_locale_required: () => "Sakyti does not know this file's source language. Set the project's source language in the portal, then retry.",
+  target_equals_source: () => "A target language is the same as the source language. Remove it from the targets.",
+  invalid_targets: () => "The target languages are missing, repeated or not supported. Check the list.",
+  duplicate_upload: () => "The same upload is listed more than once as a glossary or reference. List it once.",
+  no_pages_selected: () => "No page is selected. Choose at least one page.",
+  currency_locked: (params) => `The workspace is already billed in ${params.currency ?? "another currency"}; order in that currency.`,
+  head_office_country_required: () =>
+    "A paid order needs the workspace's country or region. Save it on the portal's Usage page.",
+  creation_key_conflict: () => "This creation_key already made a project with other settings. Use another key.",
+  project_staged: () => "Upload the project's first source file and wait for its check before adding other files.",
+  recheck: () => "Sakyti is checking this file again in its source language. Retry when that check ends.",
+  targets_required: () => "Name at least one target language.",
+  no_scope: () => "This file must be checked again before it can be ordered. Upload it again.",
+  role_forbidden: () => "Your role, or this key's limit to selected projects, does not allow this. Use a key for all projects, or ask a workspace owner.",
+  conflict: () => "Another request changed the same thing at the same time. Retry.",
+  payload_too_large: () => "Verify accepts at most 256 KiB per audit, upload overhead included. Send a smaller file.",
+  request_timeout: () => "The upload took too long to arrive. Retry.",
+  rate_limited_burst: (params) =>
+    `Too many checks in a short time. Retry${params.retry_after_seconds !== undefined ? ` in ${params.retry_after_seconds} seconds` : " later"}.`,
+  audit_limit_reached: () => "The workspace used its AI review quota. Use --mechanical-only, or retry when the quota renews.",
+  verify_network_quota: () => "Your network used its AI reviews for today. Use --mechanical-only, or retry tomorrow.",
+  verify_daily_ceiling: () => "Sakyti's AI reviews are used up for today. Use --mechanical-only, or retry tomorrow.",
+  verify_email_required: () => "Verify the workspace's email address in the portal before asking for an AI review.",
+  unsupported_format: () => "This file format is not supported here.",
+  invalid_file: () => "The file could not be read as its format. Check that it is valid.",
+  target_required: () => "This format needs a target file beside the source file.",
+  columns_required: () => "Name the table's columns with --source-column and --target-column.",
+  invalid_columns: () => "The named columns cannot be used with this table. Check --source-column, --target-column and --key-column.",
+  duplicate_id: () => "The file uses one string key more than once. Make the keys unique.",
+  too_many_strings: () => "Verify accepts at most 300 strings per audit. Split the file.",
+  string_too_long: () => "One string is too long for Verify. Shorten or remove it.",
+  invalid_locale: () => "A language code is not supported.",
+  empty_source: () => "The source file holds no text to check.",
 };
 
 /** A refusal that names a committed order (`order_id`): what exists, and how to resume it. */
@@ -121,13 +177,8 @@ export class SakytiApiError extends Error {
     };
   }
 
-  static async from(response: Response, method: string, path: string): Promise<SakytiApiError> {
-    let text = "";
-    try {
-      text = await response.text();
-    } catch {
-      text = "";
-    }
+  /** The refusal `response` answers, whose whole body is `text`. */
+  static from(response: Response, text: string, method: string, path: string): SakytiApiError {
     const parsed = parseErrorBody(text, response.headers.get("content-type"));
     if (parsed) {
       return new SakytiApiError(response.status, parsed.code, parsed.params, parsed.field, method, path, true);
@@ -177,7 +228,17 @@ function baseHint(status: number, code: string, params: Params, field: string | 
     if (status >= 500) return "The Sakyti service is unavailable right now. Retry later.";
     return "The answer did not come from the Sakyti API (a proxy or firewall refused the request).";
   }
-  return field ? `Refused (field: ${field}).` : "Refused.";
+  return `${unknownCode(status)} (code ${code}${field ? `, field ${field}` : ""}).`;
+}
+
+/** What a code this version does not know means, as far as its HTTP status says. */
+function unknownCode(status: number): string {
+  if (status === 429) return "Too many requests. Wait a moment and retry";
+  if (status >= 500) return "The Sakyti service is unavailable right now. Retry later";
+  if (status === 409) return "The project's current state does not allow this. Open the project in the portal, then retry";
+  if (status === 401 || status === 403) return "This API key may not do this. Check its scopes and projects in the portal";
+  if (status === 422) return "Sakyti did not accept a value in this request. Check the command's options and the file";
+  return "Sakyti did not accept this request. Update @sakyti/cli if the code is unclear, or contact support";
 }
 
 function describe(
@@ -193,7 +254,10 @@ function describe(
   return `${method} ${path} answered ${status} ${code}${where}: ${hintFor(status, code, params, field, fromApi)}`;
 }
 
-/** The request never got an HTTP answer: DNS, TLS, a reset connection or a timeout. */
+/**
+ * The request never got a whole answer: DNS, TLS, a timeout, a connection lost before the answer or
+ * in the middle of its body, or a success whose body is not JSON.
+ */
 export class SakytiTransportError extends Error {
   override readonly name = "SakytiTransportError";
 
@@ -204,9 +268,22 @@ export class SakytiTransportError extends Error {
   ) {
     super(`${method} ${path} got no answer: ${causeMessage}`);
   }
+
+  get hint(): string {
+    return "No complete answer arrived from Sakyti, so the request may or may not have been carried out. Check `sakyti status`, then retry.";
+  }
+
+  toJSON(): Record<string, unknown> {
+    return { code: "no_answer", message: this.message, hint: this.hint };
+  }
 }
 
 /** A local refusal before anything is sent: bad configuration, bad arguments or an unsafe path. */
 export class SakytiUsageError extends Error {
   override readonly name = "SakytiUsageError";
+}
+
+/** `.sakyti.json` could not be changed because another command holds its lock, took it over, or removed the file. */
+export class ManifestLockError extends Error {
+  override readonly name = "ManifestLockError";
 }

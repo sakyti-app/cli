@@ -22,6 +22,8 @@ beforeEach(() => {
   fake.answerConflict = null;
   fake.deliveryNames = null;
   fake.checkoutFails = false;
+  fake.openFindings = new Map();
+  fake.additions = new Map();
 });
 
 async function connect(workspace, env = { SAKYTI_API_KEY: fake.key, SAKYTI_BASE_URL: fake.url }) {
@@ -223,8 +225,8 @@ test("pull writes inside the requested folder and refuses traversal and protecte
   try {
     const pulled = await mcp.call("sakyti_pull_delivery", { run_id: ok.runs[0].id, out_dir: "i18n", path_pattern: "{locale}/{filename}" });
     assert.equal(pulled.isError, false, JSON.stringify(pulled.body));
-    assert.deepEqual(pulled.body.written, ["i18n/fr/ui.fr.json"]);
-    assert.equal(await readFile(join(workspace, "i18n/fr/ui.fr.json"), "utf8"), "fr: Start the engine.\n");
+    assert.deepEqual(pulled.body.written, ["i18n/fr/ui.json"]);
+    assert.equal(await readFile(join(workspace, "i18n/fr/ui.json"), "utf8"), "fr: Start the engine.\n");
     const { strings_delivered, words_total, open_questions } = pulled.body.report;
     assert.deepEqual([strings_delivered, words_total, open_questions], [2, 6, 1]);
 
@@ -261,5 +263,60 @@ test("a Checkout failing after admission returns the order and payment ids and h
   } finally {
     await mcp.close();
     fake.paidLocales = new Set();
+  }
+});
+
+test("a glossary or style guide upload is never sent on to a quote; orders attach it by themselves", async () => {
+  const project = fake.project();
+  fake.additions.set("ui.csv", true).set("map.json", false);
+  const workspace = await scratch({ "terms.csv": "harbor,port\n", "style.txt": "Be brief.\n", "ui.csv": "key,en\na,Start\n", "map.json": '{"a": "Start"}\n' });
+  const mcp = await connect(workspace);
+  try {
+    const send = async (path, kind) => (await mcp.call("sakyti_upload_file", { project_id: project.id, path, ...(kind ? { kind } : {}) })).body;
+    const glossary = await send("terms.csv", "glossary");
+    const guide = await send("style.txt", "reference_materials");
+    const newer = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "terms.csv", kind: "glossary", supersedes_upload_id: glossary.upload.id, idempotency_key: "up_newer_glossary" });
+    for (const body of [glossary, guide, newer.body]) {
+      assert.match(body.next_step, /never pass its id as upload_id to sakyti_quote/);
+      assert.doesNotMatch(body.next_step, /Call sakyti_quote|update_offers/);
+    }
+
+    const table = await send("ui.csv");
+    const map = await send("map.json");
+    assert.match(table.next_step, /^Call sakyti_quote with this upload_id/);
+    assert.deepEqual([table.upload.supports_additions, map.upload.supports_additions], [true, false]);
+    const files = (await mcp.call("sakyti_list_project_files", { project_id: project.id })).body;
+    assert.deepEqual(files.sources.map((s) => [s.filename, s.supports_additions]), [["ui.csv", true], ["map.json", false]]);
+
+    const order = async (attachments) => {
+      const inputs = { upload_id: table.upload.id, target_locales: [attachments ? "de" : "fr"], ...attachments };
+      const { candidate } = (await mcp.call("sakyti_quote", inputs)).body;
+      const started = await mcp.call("sakyti_localize", { ...inputs, mode: candidate.mode, quote_id: candidate.quote_id });
+      assert.equal(started.isError, false, JSON.stringify(started.body));
+      return fake.orders.get(started.body.order_id)._attached;
+    };
+    assert.deepEqual((await order(null)).references, [guide.upload.id]);
+    assert.deepEqual(await order({ glossary_upload_ids: [], reference_upload_ids: [] }), { glossary: [], references: [] });
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("open findings reach the developer: the upload says so and the refused order names the next step", async () => {
+  const project = fake.project();
+  fake.openFindings.set("ui.json", 2);
+  const mcp = await connect(await scratch({ "ui.json": "Start.\n" }));
+  try {
+    const { upload, next_step } = (await mcp.call("sakyti_upload_file", { project_id: project.id, path: "ui.json" })).body;
+    assert.equal(upload.open_finding_count, 2);
+    assert.match(next_step, /resolves them in the portal/);
+    const inputs = { upload_id: upload.id, target_locales: ["fr"] };
+    const { candidate } = (await mcp.call("sakyti_quote", inputs)).body;
+    const refused = await mcp.call("sakyti_localize", { ...inputs, mode: candidate.mode, quote_id: candidate.quote_id });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.body.error.code, "open_findings");
+    assert.match(refused.body.next_step, /They resolve them in the portal/);
+  } finally {
+    await mcp.close();
   }
 });

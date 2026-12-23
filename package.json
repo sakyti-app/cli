@@ -1,6 +1,6 @@
 {
   "name": "@sakyti/cli",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "mcpName": "com.sakyti/localize",
   "description": "Official Sakyti localization CLI and stdio MCP server (12 tools) for games and software across 12 string formats.",
   "homepage": "https://sakyti.com/agents",

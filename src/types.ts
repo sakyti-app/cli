@@ -44,6 +44,8 @@ export interface Upload {
   supersedes_upload_id: string | null;
   lineage_upload_id: string;
   created_at: string;
+  /** This version can be sent as an additions-only update; absent when the server does not say. */
+  supports_additions?: boolean;
 }
 
 export interface Project {
@@ -214,6 +216,7 @@ export interface Choice {
   target_locales: string[];
   update?: UpdateChoice | null;
   selected_pages?: number[];
+  /** Left out, the server attaches the project's active files; a list, even empty, replaces them. */
   glossary_upload_ids?: string[];
   reference_upload_ids?: string[];
 }
@@ -225,6 +228,8 @@ interface StartBase {
   country_if_unset: string | null;
   start_key: string;
   rights_attested: boolean;
+  /** Sent only when the caller allows it: order despite the file check's open findings. */
+  allow_warnings?: true;
 }
 
 /** The Start naming one candidate of the plan by its mode and quote_id. */

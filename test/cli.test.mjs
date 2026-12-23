@@ -25,6 +25,7 @@ beforeEach(() => {
   fake.checkReads = 1;
   fake.failLocales = new Set();
   fake.checkoutFails = false;
+  fake.openFindings = new Map();
 });
 
 const sakyti = (cwd, args, env = {}) =>
@@ -232,9 +233,9 @@ test("pull of the mapped files writes each delivery by its source folder and nev
   const { repo } = await twoUiFiles();
   const result = await sakyti(repo, ["pull", "--out-pattern", "{source_dir}/locales/{locale}/{filename}"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(join(repo, "app/locales/fr/ui.fr.json"), "utf8"), "fr: Start the engine.\nOpen the map.\n");
-  assert.equal(await readFile(join(repo, "app/locales/de/ui.de.json"), "utf8"), "de: Start the engine.\nOpen the map.\n");
-  assert.equal(await readFile(join(repo, "web/locales/fr/ui.fr.json"), "utf8"), "fr: Quit the game.\n");
+  assert.equal(await readFile(join(repo, "app/locales/fr/ui.json"), "utf8"), "fr: Start the engine.\nOpen the map.\n");
+  assert.equal(await readFile(join(repo, "app/locales/de/ui.json"), "utf8"), "de: Start the engine.\nOpen the map.\n");
+  assert.equal(await readFile(join(repo, "web/locales/fr/ui.json"), "utf8"), "fr: Quit the game.\n");
   assert.match(result.stdout, /2\/2 strings, 1 open question/);
 
   fake.deliveryNames = () => ["ui.json"];
@@ -526,7 +527,7 @@ test("pull refuses a symlinked folder that redirects inside the repository", asy
   await symlink("../../src/secret", join(repo, "app/locales/fr"));
   const result = await sakyti(repo, ["pull", "--out-pattern", "{source_dir}/locales/{locale}/{filename}"]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /redirects app\/locales\/fr\/ui\.fr\.json to src\/secret\/ui\.fr\.json/);
+  assert.match(result.stderr, /redirects app\/locales\/fr\/ui\.json to src\/secret\/ui\.json/);
   assert.deepEqual(await readdir(join(repo, "src/secret")), []);
 });
 
@@ -554,4 +555,185 @@ test("repeating --mode full after free allowance ends reuses the same start_key 
   assert.equal(allOrders[1].json.start.mode, "full");
   assert.equal(allOrders[1].json.start.start_key, allOrders[0].json.start.start_key);
   assert.equal(fake.orders.size, ordersBefore + 1);
+});
+
+/** What the published guides tell people to run: page, tracked source, language, pull pattern, next step's file. */
+const PUBLISHED = [
+  ["/agents", "locales/en/ui.json", "ja", "locales/{locale}/{filename}", "locales/ja/ui.json"],
+  ["/localize/renpy", "mygame/dialogue.tsv", "ja", "mygame/l10n/{locale}/{filename}", "mygame/l10n/ja/dialogue.tsv"],
+  ["/localize/unreal", "Content/Localization/Game/en/Game.po", "zh-Hans", "Content/Localization/Game/{locale}/{filename}", "Content/Localization/Game/zh-Hans/Game.po"],
+  ["/ja/localize/unreal", "Content/Localization/Game/ja/Game.po", "en", "Saved/LocalizationStaging/{locale}/{filename}", "Saved/LocalizationStaging/en/Game.po"],
+  ["/localize/unity", "Assets/Localization/Export/ui.csv", "ko", "Assets/Localization/Import/{locale}/{filename}", "Assets/Localization/Import/ko/ui.csv"],
+  ["/localize/godot", "localization/source/de.po", "de", "localization/{locale}/{filename}", "localization/de/de.po"],
+  ["/localize/rpg-maker", "scripts/dialogue_bundle.zip", "en", "localized/{locale}/{filename}", "localized/en/dialogue_bundle.zip"],
+  ["game/tl layout", "scripts/harbor_ui.txt", "ja", "game/tl/{locale}/{filename}", "game/tl/ja/harbor_ui.txt"],
+];
+
+for (const [page, source, locale, pattern, expected] of PUBLISHED) {
+  test(`${page}: init, push and pull write ${expected}`, async () => {
+    const repo = await scratch({ [source]: "Open the harbor gate.\n" });
+    const made = await sakyti(repo, ["init", "--create", "Game", "--source-locale", locale === "en" ? "ja" : "en", "--target", locale, source]);
+    assert.equal(made.status, 0, made.stderr);
+    const pushed = await sakyti(repo, ["push"]);
+    assert.equal(pushed.status, 0, pushed.stdout + pushed.stderr);
+    const [, orderId] = pushed.stdout.match(/order ([0-9a-f-]{36})/);
+    assert.equal((await sakyti(repo, ["orders", orderId])).status, 0);
+    const pulled = await sakyti(repo, ["pull", "--out-pattern", pattern]);
+    assert.equal(pulled.status, 0, pulled.stderr);
+    assert.ok(pulled.stdout.split("\n").includes(`wrote ${expected}`), pulled.stdout);
+    assert.equal(await readFile(join(repo, expected), "utf8"), `${locale}: Open the harbor gate.\n`);
+    assert.equal(await readFile(join(repo, source), "utf8"), "Open the harbor gate.\n");
+  });
+}
+
+test("without a language folder the pulled name keeps the language, so two languages never collide", async () => {
+  const { repo } = await twoUiFiles();
+  const result = await sakyti(repo, ["pull", "--out-pattern", "{source_dir}/out/{filename}"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual((await readdir(join(repo, "app/out"))).sort(), ["ui.de.json", "ui.fr.json"]);
+});
+
+test("a pull into --out never overwrites a mapped source below it", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  fake.delivered(source, "fr");
+  const repo = await scratch({
+    "locales/fr/ui.json": "SOURCE\n",
+    ".sakyti.json": manifest(project.id, { "locales/fr/ui.json": { lineage_upload_id: source.lineage_upload_id, latest_upload_id: source.id } }),
+  });
+  const result = await sakyti(repo, ["pull", "--out", "locales", "--out-pattern", "{locale}/{filename}"]);
+  assert.equal(result.status, 1, result.stdout);
+  assert.equal(await readFile(join(repo, "locales/fr/ui.json"), "utf8"), "SOURCE\n");
+});
+
+test("push orders with the project's own glossary and style guide by naming no attachment", async () => {
+  const project = fake.project();
+  const glossary = fake.newUpload(project.id, "terms.csv", Buffer.from("harbor,port\n"), "glossary", null);
+  const guide = fake.newUpload(project.id, "style.txt", Buffer.from("Be brief.\n"), "reference_materials", null);
+  glossary.status = guide.status = "accepted";
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  fake.delivered(source, "fr");
+  const repo = await scratch({
+    "ui.json": "Start now.\n",
+    "new.json": "Quit.\n",
+    ".sakyti.json": manifest(project.id, { "ui.json": { lineage_upload_id: source.lineage_upload_id, latest_upload_id: source.id } }),
+  });
+  fake.requests.length = 0;
+  const result = await sakyti(repo, ["push", "ui.json", "new.json", "--target", "fr"]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const sent = fake.sent("POST", /\/(quote|orders)$/);
+  assert.equal(sent.length, 4);
+  const orders = [...fake.orders.values()].slice(-2);
+  assert.deepEqual(orders.map((o) => o.purpose), ["update", "start"]);
+  for (const order of orders) assert.deepEqual(order._attached, { glossary: [glossary.id], references: [guide.id] });
+});
+
+test("open findings stop a push before anything is quoted, until they are resolved or allowed", async () => {
+  const project = fake.project();
+  fake.openFindings.set("ui.json", 3);
+  const repo = await scratch({ "ui.json": "Start.\n", ".sakyti.json": manifest(project.id, {}, { target_locales: ["fr"] }) });
+  const ordered = fake.orders.size;
+
+  const refused = await sakyti(repo, ["push", "ui.json"]);
+  assert.equal(refused.status, 3, refused.stderr);
+  assert.match(refused.stdout, /3 open findings/);
+  assert.ok(refused.stdout.includes(`${fake.url}/portal/projects/${project.id}`), refused.stdout);
+  assert.equal(fake.sent("POST", /\/(quote|orders)$/).length, 0);
+  assert.equal(fake.orders.size, ordered);
+  // The accepted upload is mapped, so the commands the message names order it without a new upload.
+  const upload = [...fake.uploads.values()].at(-1);
+  assert.equal(JSON.parse(await readFile(join(repo, ".sakyti.json"), "utf8")).files["ui.json"].latest_upload_id, upload.id);
+
+  const json = await sakyti(repo, ["push", "ui.json", "--mode", "full", "--json"]);
+  assert.equal(json.status, 3);
+  const [result] = JSON.parse(json.stdout).results;
+  assert.deepEqual([result.outcome, result.refusal.code, result.upload.open_finding_count], ["refused", "open_findings", 3]);
+
+  const [resolved, allowed] = advised(refused.stdout);
+  assert.deepEqual(allowed, [...resolved, "--allow-warnings"]);
+  const forced = await sakyti(repo, allowed);
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  assert.equal(fake.sent("POST", /\/orders$/).at(-1).json.start.allow_warnings, true);
+  assert.equal(fake.sent("POST", /uploads$/).length, 1);
+});
+
+test("a resolved finding orders without --allow-warnings, and the field is not sent", async () => {
+  const project = fake.project();
+  fake.openFindings.set("ui.json", 1);
+  const repo = await scratch({ "ui.json": "Start.\n", ".sakyti.json": manifest(project.id, {}, { target_locales: ["fr"] }) });
+  const refused = await sakyti(repo, ["push", "ui.json"]);
+  assert.match(refused.stdout, /1 open finding,/);
+  [...fake.uploads.values()].at(-1).open_finding_count = 0; // resolved in the portal
+  const ordered = await sakyti(repo, advised(refused.stdout)[0]);
+  assert.equal(ordered.status, 0, ordered.stdout + ordered.stderr);
+  assert.ok(!("allow_warnings" in fake.sent("POST", /\/orders$/)[0].json.start));
+});
+
+test("open findings hold back an update but not the report of a language with nothing to order", async () => {
+  const { app, repo } = await twoUiFiles();
+  fake.setState(app.lineage_upload_id, "de", "in_progress");
+  fake.openFindings.set("ui.json", 2);
+  const result = await sakyti(repo, ["push", "app/ui.json"]);
+  assert.equal(result.status, 3);
+  assert.match(result.stdout, /2 open findings/);
+  assert.match(result.stdout, /de: an order or update of this file in de is still in progress/);
+  assert.equal(fake.sent("POST", /\/orders$/).length, 0);
+
+  const web = await sakyti(repo, ["push", "web/ui.json", "--target", "fr"]);
+  assert.equal(web.status, 0, web.stdout); // unchanged and delivered: nothing to hold back
+});
+
+test("open findings on an additions update preserve --update-mode additions in both recovery commands", async () => {
+  const { repo } = await twoUiFiles();
+  fake.openFindings.set("ui.json", 2);
+  const refused = await sakyti(repo, ["push", "app/ui.json", "--target", "fr", "--update-mode", "additions"]);
+  assert.equal(refused.status, 3, refused.stdout + refused.stderr);
+  assert.equal(fake.sent("POST", /\/orders$/).length, 0);
+
+  const [resolved, allowed] = advised(refused.stdout);
+  assert.deepEqual(resolved, ["push", "app/ui.json", "--update-mode", "additions", "--target", "fr"]);
+  assert.deepEqual(allowed, [...resolved, "--allow-warnings"]);
+
+  const forced = await sakyti(repo, allowed);
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  const { start } = fake.sent("POST", /\/orders$/).at(-1).json;
+  assert.deepEqual([start.mode, start.action, start.allow_warnings], ["update", "additions", true]);
+});
+
+test("--json prints one document when the connection drops in the middle of an answer", async () => {
+  const dir = await scratch();
+  fake.failNext = [{ method: "GET", pattern: /whoami$/, cut: true, times: 9 }];
+  const result = await sakyti(dir, ["whoami", "--json"]);
+  assert.equal(result.status, 1, result.stderr);
+  const { error } = JSON.parse(result.stdout);
+  assert.equal(error.code, "no_answer");
+  assert.match(error.message, /GET \/api\/v1\/whoami/);
+  assert.doesNotMatch(result.stderr, /\n\s+at /, "no stack trace");
+});
+
+test("a push whose second file loses its connection still reports the first file's order as JSON", async () => {
+  const { repo } = await twoUiFiles();
+  await writeFile(join(repo, "web/ui.json"), "Quit the big game.\n");
+  let uploads = 0;
+  fake.onAccepted = () => {
+    uploads += 1;
+    if (uploads === 1) fake.failNext = [{ method: "POST", pattern: /uploads$/, cut: true, times: 9 }];
+  };
+  const result = await sakyti(repo, ["push", "app/ui.json", "web/ui.json", "--target", "fr", "--json"]);
+  assert.equal(result.status, 1, result.stderr);
+  const body = JSON.parse(result.stdout);
+  assert.deepEqual(body.results.map((r) => [r.path, r.outcome]), [["app/ui.json", "ordered"]]);
+  assert.equal(body.error.code, "no_answer");
+});
+
+test("an order whose answer never arrives is recorded beside the other languages' orders", async () => {
+  const { repo } = await twoUiFiles();
+  const orderedBefore = fake.orders.size;
+  fake.failNext = [{ method: "POST", pattern: /\/orders$/, cut: true, times: 4 }];
+  const result = await sakyti(repo, ["push", "app/ui.json", "--json"]); // fr is lost, de is ordered
+  assert.equal(result.status, 3, result.stderr);
+  const [fr, de] = JSON.parse(result.stdout).results[0].results;
+  assert.deepEqual([fr.locales, fr.error.code], [["fr"], "no_answer"]);
+  assert.deepEqual([de.locales, de.order.status], [["de"], "completed"]);
+  assert.equal(fake.orders.size, orderedBefore + 1);
 });

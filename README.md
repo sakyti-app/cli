@@ -16,6 +16,10 @@ A key expires after 30 days unless you pick another expiry (90 days, 365 days or
 it. An expired key is refused with `401 invalid_api_key`; create a new one and replace it wherever you
 set it, CI secrets included.
 
+New keys can only read. Tick **Upload and order** (`write`) for `init --create`, `push` and free orders, and
+**Paid orders and checkout** (`billing`) for paid ones. `init --create` also needs a key that is not limited to
+selected projects.
+
 Or keep it out of your shell history in `~/.config/sakyti/config.json`: `{"api_key": "sk_live_..."}`.
 Never commit it. `.sakyti.json` in your repository holds only the project and file mapping; it must
 be a regular file, and the CLI refuses a `.sakyti.json` symlink before sending anything.
@@ -73,16 +77,36 @@ npx -y @sakyti/cli push            # upload changed files, start free orders, pr
 npx -y @sakyti/cli status          # files, languages, update offers
 npx -y @sakyti/cli questions       # Sakyti's optional questions, with each string's key
 npx -y @sakyti/cli answer <id> --option "person"
-npx -y @sakyti/cli pull --out-pattern "locales/{locale}/{filename}"
+npx -y @sakyti/cli pull --out-pattern "locales/{locale}/{filename}"   # locales/fr/ui.json
 ```
 
 `push` sends a changed file as the next version of the same file and orders only the update of
 what changed, per language. A language that cannot be updated now (still running, never delivered,
 changed again elsewhere) is reported, never re-ordered at full price. A full order happens only for
-a file Sakyti has not seen, or with `--mode full`.
+a file Sakyti has not seen, or with `--mode full`. The project's active glossaries and style guides are
+attached to every order.
+
+If the file check leaves findings open, `push` uploads the file, orders nothing, prints how many findings are
+open and exits 3. Resolve them in the portal and run the command it prints, or add `--allow-warnings` to order
+anyway.
 
 Paid orders never charge a card from the CLI: they print a Stripe Checkout link that you open
-yourself. Free orders and samples start at once.
+yourself. Free orders and samples start at once. A paid order needs the workspace's billing country: save it once
+on the portal's **Usage & team** page before the first one, or the order is refused with `409 invalid_country`.
+
+Several commands may run in one repository at once: they take turns changing `.sakyti.json` through
+`.sakyti.json.lock`, which each removes when it ends.
+
+### Send only new and changed entries
+
+`push --update-mode additions` updates a delivered file from a file that holds only its new and changed
+entries; nothing is removed. Both versions must be in a row or entry format:
+
+| Takes additions | Needs the whole file (`--update-mode complete`, the default) |
+| --- | --- |
+| XLIFF, PO, CSV, TSV, XLSX, XML, JSON that is a list of records | key-value JSON, `.strings`, TXT, SRT, DOCX, ZIP |
+
+Any other file is refused with `422 additions_unsupported`.
 
 ### Audit an existing translation
 
@@ -92,7 +116,8 @@ sakyti verify game.po --target-locale de --mechanical-only --json
 sakyti verify ui.csv --source-column English --target-column French --target-locale fr
 ```
 
-Use a key with read and write access that is not limited to selected projects. Verify accepts up to 300 strings and 256 KiB
+Use a key that is not limited to selected projects: `read` is enough for `--mechanical-only`, and `--agent` also
+needs `write`. Verify accepts up to 300 strings and 256 KiB
 including upload overhead. The report includes counts, up to 20 findings with excerpts from the
 uploaded files, agent coverage and a fix estimate. It creates no order or translated file.
 
@@ -130,9 +155,15 @@ the portal link.
 | `SAKYTI_WORKSPACE` | The folder the MCP server reads and writes in, default its start folder |
 
 Output patterns take `{locale}`, `{filename}` (the delivered file's name), `{source_dir}` and
-`{source_name}`. A delivered file is written only at the exact path its pattern renders, never
+`{source_name}`. Where a folder of the pattern holds `{locale}`, a file keeps its source name
+(`locales/{locale}/{filename}` writes `locales/fr/ui.json`); elsewhere its name carries the language
+(`ui.fr.json`). A delivered file is written only at the exact path its pattern renders, never
 through a symlinked folder or file, and never into `.git/`, `.github/`, lockfiles, `package.json`
 or `.env` files.
+
+Exit status: 0 done; 1 refused by Sakyti or by a local check; 2 bad arguments; 3 done in part, with something
+left for you. With `--json`, statuses 0, 1 and 3 print one JSON document, also when the connection drops;
+`error.code` is then `no_answer`.
 
 ## Glama MCP Server Listing
 

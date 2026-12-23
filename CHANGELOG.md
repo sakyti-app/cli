@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 (2026-12-23)
+
+- Drop duplicate locale suffix on `sakyti pull` when output pattern already includes `{locale}` in a folder.
+- Add `.sakyti.json.lock` locking + atomic writes so concurrent `sakyti init` invocations never drop files.
+- Enable transient retries on stateless `quote()` calls, format API errors clearly, and keep `--json` valid on mid-response disconnects.
+- Default `sakyti push` to attach project glossaries and style guides automatically, block open file findings by default with `--allow-warnings` opt-in, and preserve `--update-mode additions` in recovery commands.
+- Expose `supports_additions` in MCP upload/file tool outputs and clarify glossary/style-guide handling.
+
 ## 0.1.3 (2026-12-23)
 - Fix `sakyti quote` and `sakyti push` request schema (`target_locales` instead of stale `languages` field) so quoting and ordering succeed against the live Sakyti API.
 - Add `sakyti verify` CLI command for structural and AI translation audits (`POST /api/v1/verify`).

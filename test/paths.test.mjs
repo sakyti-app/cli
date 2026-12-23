@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 import { globMatch } from "../dist/glob.js";
 import { ensureDirInside, protectedReason, relativeSegments, UnsafePathError, writeInside } from "../dist/paths.js";
-import { checkPattern, planUpdates, renderPattern, serverFilename, startKey, uploadKey } from "../dist/workflow.js";
+import { checkPattern, planUpdates, pulledName, renderPattern, serverFilename, startKey, uploadKey } from "../dist/workflow.js";
 
 async function sandbox() {
   const base = await realpath(await mkdtemp(join(tmpdir(), "sakyti-paths-")));
@@ -143,4 +143,25 @@ test("updates bind only the offer for exactly this upload; everything else is a 
   assert.deepEqual(stale.map((p) => p.code), ["stale"]);
   // Unchanged bytes: a delivered language without an offer is up to date.
   assert.deepEqual(planUpdates(files([lang("it", "delivered")], []), "L", "u2", ["it"], false).map((p) => p.code), ["up_to_date"]);
+});
+
+test("a pulled file drops the language the server added only where a folder names it", () => {
+  const cases = [
+    ["locales/{locale}/{filename}", "harbor_ui.ja.txt", "ja", "harbor_ui.txt", "harbor_ui.txt"],
+    ["l10n-{locale}/{filename}", "Game.zh-Hans.po", "zh-Hans", "Game.po", "Game.po"],
+    ["{locale}/{filename}", "README.fr", "fr", "README", "README"],
+    ["{locale}/{filename}", "bundle.tar.fr.gz", "fr", "bundle.tar.gz", "bundle.tar.gz"],
+    ["{locale}/{filename}", "sub/menu.fr.json", "fr", "pack.zip", "sub/menu.json"],
+    // No folder names the language: the name must.
+    ["out/{filename}", "ui.fr.json", "fr", "ui.json", "ui.fr.json"],
+    ["out/{locale}-{filename}", "ui.fr.json", "fr", "ui.json", "ui.fr.json"],
+    // The client's own name, which the server leaves as it is.
+    ["{locale}/{filename}", "strings.ja.txt", "ja", "strings.ja.txt", "strings.ja.txt"],
+    // Another language, or nothing before the language.
+    ["{locale}/{filename}", "ui.en.json", "fr", "x.zip", "ui.en.json"],
+    ["{locale}/{filename}", ".fr.json", "fr", "x.zip", ".fr.json"],
+  ];
+  for (const [pattern, name, locale, source, expected] of cases) {
+    assert.equal(pulledName(pattern, name, locale, source), expected, `${pattern} ${name}`);
+  }
 });

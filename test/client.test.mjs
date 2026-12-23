@@ -90,8 +90,41 @@ test("an order whose answer was lost is retried under its start_key and answers 
   assert.equal([...fake.orders.values()].filter((o) => o.upload_id === source.id).length, 1);
 });
 
+test("a quote is retried on 502, 503, 504 and a connection lost before or during its answer", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
+  for (const failure of [{ status: 502 }, { status: 503 }, { status: 504 }, { reset: true }, { cut: true }]) {
+    fake.requests.length = 0;
+    fake.failNext = [{ method: "POST", pattern: /quote$/, times: 2, ...failure }];
+    const plan = await client.quote(source.id, { target_locales: ["fr"] });
+    assert.equal(plan.kind, "whole_free", JSON.stringify(failure));
+    assert.equal(fake.sent("POST", /quote$/).length, 3, JSON.stringify(failure));
+  }
+  assert.equal([...fake.orders.values()].filter((o) => o.upload_id === source.id).length, 0);
+});
+
+test("a quote's refusal is not retried", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
+  fake.failNext = [{ method: "POST", pattern: /quote$/, status: 409, times: 1, body: { code: "unpriced", params: {} } }];
+  await assert.rejects(client.quote(source.id, { target_locales: ["fr"] }), (error) => error.code === "unpriced");
+  assert.equal(fake.sent("POST", /quote$/).length, 1);
+});
+
+test("a download cut in the middle is retried and whole", async () => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.");
+  const { deliveryId } = fake.delivered(source, "fr");
+  fake.failNext = [{ method: "GET", pattern: /files\/ui\.fr\.json$/, cut: true, times: 1 }];
+  assert.equal(new TextDecoder().decode(await client.deliveryFile(deliveryId, "ui.fr.json")), "fr: Start.");
+});
+
+test("a success that is not JSON is no answer, never a syntax error", async () => {
+  fake.failNext = [{ method: "GET", pattern: /whoami$/, status: 200, times: 1, raw: "<html>captive portal</html>" }];
+  await assert.rejects(client.whoami(), (error) => error instanceof SakytiTransportError && !/captive/.test(error.message));
+});
+
 for (const [name, call, pattern] of [
-  ["a quote", (c, ids) => c.quote(ids.upload, { target_locales: ["fr"] }), /quote$/],
   ["an answer", (c, ids) => c.answerClarification(ids.question, { option: "person" }), /answer$/],
   ["Checkout", (c, ids) => c.checkout(ids.order), /checkout$/],
 ]) {
@@ -144,6 +177,42 @@ test("refusals keep status, code, params and field, with a hint", async () => {
     assert.ok(error.fromApi);
     assert.doesNotMatch(error.hint, /^Refused\.$/, `${code} has a specific hint`);
   }
+});
+
+/** Refusals of `/api/v1` an order, an update, an upload or an audit can meet, by status. */
+const REFUSALS = {
+  409: ["source_is_glossary", "unpriced", "open_findings", "upload_not_ready", "upload_superseded", "update_active", "already_delivered",
+    "selection_changed", "draft_incomplete", "order_changed", "currency_locked", "head_office_country_required", "project_staged",
+    "recheck", "targets_required", "no_scope", "conflict", "checksum_mismatch", "creation_key_conflict"],
+  422: ["additions_unsupported", "source_locale_required", "target_equals_source", "invalid_targets", "duplicate_upload",
+    "no_pages_selected", "columns_required", "duplicate_id", "too_many_strings"],
+  503: ["unavailable", "overloaded", "artifact_unavailable", "stripe_unavailable"],
+};
+
+test("every refusal says what happened, each its own way, and an unknown code still names itself", async () => {
+  const quiet = new SakytiClient({ baseUrl: fake.url, apiKey: fake.key, userAgent: USER_AGENT, retry: { attempts: 1, baseDelayMs: 0, maxDelayMs: 0 } });
+  const refusal = async (status, code) => {
+    fake.failNext = [{ method: "GET", pattern: /whoami$/, status, times: 1, body: { code, params: {} } }];
+    return quiet.whoami().catch((error) => error);
+  };
+  const generic = new Set();
+  for (const status of [400, 403, 409, 422, 429, 503]) {
+    const error = await refusal(status, "brand_new_code");
+    assert.doesNotMatch(error.hint, /Refused/);
+    assert.match(error.hint, /brand_new_code/);
+    generic.add(error.hint);
+  }
+  assert.equal(generic.size, 6);
+  const hints = [];
+  for (const [status, codes] of Object.entries(REFUSALS)) {
+    for (const code of codes) {
+      const { hint, message } = await refusal(Number(status), code);
+      assert.ok(!hint.includes(`code ${code}`), `${code} has its own hint: ${hint}`);
+      assert.ok(message.includes(`${status} ${code}`));
+      hints.push(hint);
+    }
+  }
+  assert.equal(new Set(hints).size, hints.length);
 });
 
 test("a proxy's HTML refusal is reported by status, never quoted", async () => {

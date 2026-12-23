@@ -2,11 +2,12 @@
  * A thin client of Sakyti's public API (`/api/v1`): one method per route, typed answers, and
  * retries chosen per operation.
  *
- * Retries: a transient answer (429, 502, 503, 504) or a lost connection is retried only where a
- * repeat cannot do the work twice: GET and HEAD; an upload sent with an `Idempotency-Key` (the
- * server answers the first upload again, 200); and an order, whose required `start_key` makes the
- * server answer the same order again (200). Every other POST is sent once: a quote, Checkout,
- * an answer, a finding decision and an upload without a key.
+ * Retries: a transient answer (429, 502, 503, 504) or a connection lost before the end of the
+ * answer's body is retried only where a repeat cannot do the work twice: GET and HEAD; a quote,
+ * which holds and changes nothing; an upload sent with an `Idempotency-Key` (the server answers the
+ * first upload again, 200); and an order, whose required `start_key` makes the server answer the
+ * same order again (200). Every other POST is sent once: Checkout, an answer and an upload
+ * without a key.
  *
  * Every id interpolated into a path is checked to be a UUID first, so a value a caller or an
  * agent passes cannot change which route is called.
@@ -85,6 +86,12 @@ interface Call {
   headers?: Record<string, string>;
   retry: boolean;
   slow?: boolean;
+}
+
+interface Answered {
+  call: Call;
+  status: number;
+  bytes: Uint8Array;
 }
 
 export function checkId(value: string, field: string): string {
@@ -186,7 +193,7 @@ export class SakytiClient {
       data.append("rights_attested", request.rightsAttested ? "true" : "false");
       return data;
     };
-    const response = await this.send({
+    const answer = await this.send({
       method: "POST",
       path: `${API}/projects/${checkId(projectId, "project_id")}/uploads`,
       form,
@@ -194,7 +201,7 @@ export class SakytiClient {
       retry: key !== null,
       slow: true,
     });
-    return { upload: (await response.json()) as Upload, replayed: response.status === 200 };
+    return { upload: parsed<Upload>(answer), replayed: answer.status === 200 };
   }
 
   getUpload(uploadId: string): Promise<Upload> {
@@ -211,13 +218,13 @@ export class SakytiClient {
 
   // --- quotes and orders ------------------------------------------------------------------
 
-  /** The offer plan: each candidate priced with its quote_id; nothing is held. Sent once. */
+  /** The offer plan: each candidate priced with its quote_id; nothing is held. */
   quote(uploadId: string, choice: Choice): Promise<OfferPlan> {
     return this.json({
       method: "POST",
       path: `${API}/uploads/${checkId(uploadId, "upload_id")}/quote`,
       json: choice,
-      retry: false,
+      retry: true,
     });
   }
 
@@ -298,13 +305,13 @@ export class SakytiClient {
   /** One delivered file's bytes, by its exact name inside the delivered version. */
   async deliveryFile(deliveryId: string, name: string): Promise<Uint8Array> {
     const encoded = name.split("/").map(encodeURIComponent).join("/");
-    const response = await this.send({
+    const { bytes } = await this.send({
       method: "GET",
       path: `${API}/deliveries/${checkId(deliveryId, "delivery_id")}/files/${encoded}`,
       retry: true,
       slow: true,
     });
-    return new Uint8Array(await response.arrayBuffer());
+    return bytes;
   }
 
   deliveryReport(deliveryId: string): Promise<DeliveryReport> {
@@ -318,8 +325,7 @@ export class SakytiClient {
   // --- transport --------------------------------------------------------------------------
 
   private async json<T>(call: Call): Promise<T> {
-    const response = await this.send(call);
-    return (await response.json()) as T;
+    return parsed<T>(await this.send(call));
   }
 
   private url(call: Call): string {
@@ -355,13 +361,16 @@ export class SakytiClient {
     return Math.min(this.retry.baseDelayMs * 2 ** (attempt - 1), this.retry.maxDelayMs);
   }
 
-  private async send(call: Call): Promise<Response> {
+  /** The answer with its whole body read, so a connection lost halfway through is retried too. */
+  private async send(call: Call): Promise<Answered> {
     const attempts = call.retry ? Math.max(1, this.retry.attempts) : 1;
     const url = this.url(call);
     for (let attempt = 1; ; attempt++) {
       let response: Response;
+      let bytes: Uint8Array;
       try {
         response = await this.fetchImpl(url, this.init(call));
+        bytes = new Uint8Array(await response.arrayBuffer());
       } catch (error) {
         if (attempt < attempts) {
           await this.sleep(this.delay(attempt));
@@ -372,13 +381,21 @@ export class SakytiClient {
       // Workspace and service quota refusals cannot clear during a short retry loop.
       const quota = call.path === `${API}/verify` && response.status === 429 && !response.headers.has("retry-after");
       if (!quota && TRANSIENT.has(response.status) && attempt < attempts) {
-        await response.body?.cancel().catch(() => undefined);
         await this.sleep(this.delay(attempt, response));
         continue;
       }
-      if (!response.ok) throw await SakytiApiError.from(response, call.method, call.path);
-      return response;
+      if (!response.ok) throw SakytiApiError.from(response, new TextDecoder().decode(bytes), call.method, call.path);
+      return { call, status: response.status, bytes };
     }
+  }
+}
+
+/** The JSON of a successful answer; anything else (a proxy's page) is no answer from the API. */
+function parsed<T>({ call, bytes }: Answered): T {
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+  } catch {
+    throw new SakytiTransportError(call.method, call.path, "the answer was not JSON");
   }
 }
 

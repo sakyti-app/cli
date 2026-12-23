@@ -24,7 +24,9 @@ path to its uploaded file. If it is unclear which files are sources, ask the dev
 
 ## 2. Check the key and the project
 
-Call `sakyti_whoami`. Uploading and ordering need the `write` scope; paid orders need `billing`.
+Call `sakyti_whoami`. Uploading and ordering need the `write` scope; paid orders need `billing`. A paid order
+also needs the workspace's billing country: when it is refused with `409 invalid_country`, ask the developer to
+save the country on the portal's Usage & team page, then quote again.
 
 API keys expire 30 days after creation unless the developer picks another expiry (90 days, 365 days
 or never) when creating the key in the portal; `key.expires_at` in the answer is this key's end date,
@@ -39,6 +41,12 @@ and source language and call `sakyti_create_project`.
 
 For each source file, call `sakyti_upload_file` with its path. It waits for Sakyti's file check and
 returns `accepted` or `rejected` (tell the developer the `rejection_code`).
+
+- When `open_finding_count` is above 0, show the developer the findings and `portal_url`. Sakyti refuses an
+  order (`open_findings`) until they resolve them in the portal; never order around it on your own.
+- A term list is uploaded with `kind: "glossary"`, a style guide or notes with `kind: "reference_materials"`.
+  They are not files to translate: never quote or order them. The project's active ones are attached to every
+  order when `glossary_upload_ids` and `reference_upload_ids` are left out.
 
 - A file already in `.sakyti.json` with a `latest_upload_id` is a new version: pass
   `supersedes_upload_id` = that id.
@@ -57,6 +65,9 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
 - A new version of a delivered file: only after it is accepted, call `sakyti_list_project_files` and
   take the `update_offers` whose `upload_id` is this upload. Quote and order each language
   separately with `update: {mode: "complete", delivery_line_id, base_run_id}` from its offer.
+  Use `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO, CSV, TSV,
+  XLSX, XML and JSON lists of records can take it; key-value JSON, `.strings`, TXT, SRT, DOCX and ZIP cannot,
+  nor can an upload whose `supports_additions` is false.
   A language with no offer (still running, never delivered, only sampled, or the file changed again)
   is not ordered: tell the developer why. Never fall back to a full order for a file that already
   has a lineage.
@@ -87,7 +98,9 @@ a variable.
 ## 7. Pull and check
 
 Call `sakyti_pull_delivery` with the run's `delivery_id`, the repository's locale folder as
-`out_dir`, and a `path_pattern` such as `{locale}/{filename}` matching the project's layout. Then run
+`out_dir`, and a `path_pattern` such as `{locale}/{filename}` matching the project's layout. With `{locale}` in
+a folder the file keeps its source name (`ja/ui.json`); without it the name carries the language
+(`ui.ja.json`). Then run
 the repository's own build, lint and tests. Report the written files, the quality summary, the
 questions you answered (with your citations) and the ones waiting for the developer.
 
@@ -110,7 +123,7 @@ npx -y @sakyti/cli verify ui.csv --source-column English --target-column French 
   `--agent`, or `--mechanical-only` when `CI` is set.
 - Exit status: 0 clean, 1 defects found, 2 invalid arguments, 3 quota used up or review still
   running. `--fail-on certain|any|none` chooses which findings exit 1; `--json` prints the report.
-- The key needs `read` and `write` and must not be limited to selected projects.
+- The key must not be limited to selected projects. `--mechanical-only` needs `read`; `--agent` also needs `write`.
 
 Without the CLI, send the same audit as `POST https://app.sakyti.com/api/v1/verify` with
 `Authorization: Bearer $SAKYTI_API_KEY` and multipart fields `source` (file), `target` (file,
@@ -125,4 +138,5 @@ unless they ask for it.
 
 The same loop runs from a shell: `npx -y @sakyti/cli init --project <id> <files>`, then
 `npx -y @sakyti/cli push` (it keeps `.sakyti.json` and follows the update rules above),
-`sakyti questions`, `sakyti answer <id> --option <text>`, and `sakyti pull`.
+`sakyti questions`, `sakyti answer <id> --option <text>`, and `sakyti pull`. `push` exits 3 without ordering
+when the file check left findings open; add `--allow-warnings` only when the developer says to order anyway.

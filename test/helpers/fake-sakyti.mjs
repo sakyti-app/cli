@@ -4,7 +4,9 @@
 // anything but the lineage's latest version is `409 already_replaced`; update offers exist
 // only for an accepted newer version of a delivered, not busy file; a start_key answers its
 // first order (200) or `409 start_key_conflict`; a Start must name a candidate of the current
-// offer plan by mode and quote_id, else `409 quote_changed`.
+// offer plan by mode and quote_id, else `409 quote_changed`; a Start on an upload with open findings
+// is `409 open_findings` unless it carries `allow_warnings`; an order whose request leaves an
+// attachment list out takes the project's active ones.
 // Every request is recorded, so tests assert on what the client actually sent.
 
 import { createHash, randomUUID } from "node:crypto";
@@ -29,9 +31,12 @@ export class FakeSakyti {
     // Knobs a test turns.
     this.checkReads = 1; // GETs of an upload before its check ends
     this.verdicts = new Map(); // filename -> "rejected"
+    this.openFindings = new Map(); // filename -> findings its check leaves open
+    this.additions = new Map(); // filename -> supports_additions, absent when not set
     this.paidLocales = new Set(); // target locales a full order or update of costs money
     // [{method, pattern, status, times, body?, raw?, headers?, reset?, after?}]: `after` applies
-    // the request first and then answers the failure (a lost answer); `reset` drops the socket.
+    // the request first and then answers the failure (a lost answer); `reset` drops the socket;
+    // `cut` drops it in the middle of a 200 answer's body.
     this.failNext = [];
     this.onAccepted = null; // (upload) => void, called once when an upload's check accepts it
     this.suppressOffers = new Set(); // target locales whose update offers the files page hides
@@ -136,6 +141,7 @@ export class FakeSakyti {
       supersedes_upload_id: supersedes,
       lineage_upload_id: prior ? prior.lineage_upload_id : id,
       created_at: now(),
+      ...(this.additions.has(filename) ? { supports_additions: this.additions.get(filename) } : {}),
       _bytes: bytes,
       _reads: this.checkReads,
     };
@@ -151,7 +157,10 @@ export class FakeSakyti {
         const verdict = this.verdicts.get(upload.filename) ?? "accepted";
         upload.status = verdict;
         if (verdict === "rejected") upload.rejection_code = "unsupported_format";
-        if (verdict === "accepted") this.onAccepted?.(upload);
+        if (verdict === "accepted") {
+          upload.open_finding_count = this.openFindings.get(upload.filename) ?? 0;
+          this.onAccepted?.(upload);
+        }
       }
     }
     return upload;
@@ -205,8 +214,22 @@ export class FakeSakyti {
       update_offers: [...offers, ...this.extraOffers],
       checking: uploads.filter((u) => u.status === "received" || u.status === "checking").map((u) => this.view(u)),
       refused: uploads.filter((u) => u.status === "rejected").map((u) => this.view(u)),
-      glossaries: [],
-      references: [],
+      glossaries: this.active(projectId, "glossary").map((u) => this.view(u)),
+      references: this.active(projectId, "reference_materials").map((u) => this.view(u)),
+    };
+  }
+
+  /** The project's accepted uploads of `kind`: what an order attaches when its request names none. */
+  active(projectId, kind) {
+    return [...this.uploads.values()].filter((u) => u.project_id === projectId && u.kind === kind && u.status === "accepted");
+  }
+
+  /** The attachments an order takes, by the ids its request names or the project's active files. */
+  attached(upload, choice) {
+    const ids = (named, kind) => named ?? this.active(upload.project_id, kind).map((u) => u.id);
+    return {
+      glossary: ids(choice.glossary_upload_ids, "glossary"),
+      references: ids(choice.reference_upload_ids, "reference_materials"),
     };
   }
 
@@ -230,8 +253,7 @@ export class FakeSakyti {
       upload: upload.id,
       targets: choice.target_locales,
       pages: choice.selected_pages ?? [],
-      glossary: choice.glossary_upload_ids ?? [],
-      references: choice.reference_upload_ids ?? [],
+      ...this.attached(upload, choice),
       update,
       mode,
       subtotal,
@@ -376,7 +398,7 @@ export class FakeSakyti {
 
   orderView(order) {
     if (this.autoComplete) for (const run of order.runs) this.finish(run);
-    const { _upload, _update, ...rest } = order;
+    const { _upload, _update, _attached, ...rest } = order;
     return { ...rest, runs: order.runs.map((r) => ({ ...r })) };
   }
 
@@ -409,6 +431,10 @@ export class FakeSakyti {
     const failNow = () => {
       fail.times -= 1;
       if (fail.reset) return req.socket.destroy();
+      if (fail.cut) {
+        res.writeHead(200, { "content-type": "application/json", "content-length": "4096" });
+        return res.write('{"partial": ', () => req.socket.destroy());
+      }
       if (fail.raw !== undefined) {
         res.writeHead(fail.status, fail.headers ?? { "content-type": "text/html" });
         return res.end(fail.raw);
@@ -509,12 +535,16 @@ export class FakeSakyti {
         }
         return [200, { ...this.orderView(earlier), replayed: true }];
       }
+      if (upload.open_finding_count > 0 && start.allow_warnings !== true) {
+        return err(409, "open_findings", { open_finding_count: upload.open_finding_count });
+      }
       const plan = this.planOf(upload, choice);
       const named = { sample: plan.sample, full: plan.full, update: plan.update }[start.mode];
       if (!named || named.quote_id !== start.quote_id) return err(409, "quote_changed", { kind: plan.kind });
       const subtotal = named.price.subtotal_minor;
       const purpose = start.mode === "update" ? "update" : start.mode === "sample" && plan.kind === "choice" ? "sample" : "start";
       const order = this.makeOrder(upload, choice.target_locales, purpose, subtotal, choice.update ?? null);
+      order._attached = this.attached(upload, choice);
       this.startKeys.set(start.start_key, { fingerprint, orderId: order.id });
       if (order.requires_payment && this.checkoutFails) {
         return err(503, "stripe_unavailable", { order_id: order.id, payment_id: order.payment_id });

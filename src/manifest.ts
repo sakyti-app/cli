@@ -7,6 +7,9 @@
  * The file holds no secret and no base URL; a key named `base_url` or `api_key` is ignored. It is
  * read only as a regular file: a `.sakyti.json` that is a symlink is refused before any request.
  *
+ * It is changed only under `withManifestLock`, by reading it, changing what was read and renaming a
+ * complete new file over it, so commands running at the same time keep each other's entries.
+ *
  * ```json
  * {
  *   "project_id": "…",
@@ -19,15 +22,21 @@
  * ```
  */
 
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { link, lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { checkId } from "./client.js";
-import { SakytiUsageError } from "./errors.js";
-import { relativeSegments, UnsafePathError } from "./paths.js";
+import { ManifestLockError, SakytiUsageError } from "./errors.js";
+import { relativeSegments, UnsafePathError, writeInside } from "./paths.js";
 
 export const MANIFEST_NAME = ".sakyti.json";
+export const LOCK_NAME = `${MANIFEST_NAME}.lock`;
+/** A held lock is touched this often; one untouched for `STALE_MS` was left by a killed command. */
+const HEARTBEAT_MS = 2_000;
+const STALE_MS = 15_000;
+const LOCK_WAIT_MS = 120_000;
 const LOCALE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 
 export interface FileMapping {
@@ -122,8 +131,12 @@ export function serializeManifest(manifest: Manifest): string {
   return `${JSON.stringify(body, null, 2)}\n`;
 }
 
+function errno(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException).code;
+}
+
 function missing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
+  return errno(error) === "ENOENT";
 }
 
 /**
@@ -168,4 +181,96 @@ export async function readManifestIn(root: string): Promise<ParsedManifest | nul
   } finally {
     await handle.close();
   }
+}
+
+/** The manifest while its lock is held: what is saved replaces what no other command could change. */
+export interface LockedManifest {
+  save(manifest: Manifest): Promise<void>;
+}
+
+async function lockToken(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+}
+
+/** Remove the lock file if its holder stopped touching it. */
+async function breakStale(path: string): Promise<void> {
+  const token = await lockToken(path);
+  const info = await lstat(path).catch((error: unknown) => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (token === null || !info || Date.now() - info.mtimeMs < STALE_MS) return;
+  // Only one waiter can move a given lock file aside. If it was replaced since it was read, the
+  // file moved is a new holder's: it goes back, and `save` refuses should it have lost its place.
+  const aside = `${path}.${randomUUID()}`;
+  try {
+    await rename(path, aside);
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
+  }
+  if ((await lockToken(aside)) !== token) await link(aside, path).catch(() => undefined);
+  await unlink(aside);
+}
+
+/**
+ * Run `work` holding `.sakyti.json.lock` in `root` (canonical), created exclusively. A second
+ * command waits up to `waitMs` for it, with growing, uneven pauses, and takes over a stale one.
+ */
+export async function withManifestLock<T>(
+  root: string,
+  work: (locked: LockedManifest) => Promise<T>,
+  waitMs = LOCK_WAIT_MS,
+): Promise<T> {
+  const path = join(root, LOCK_NAME);
+  const token = randomUUID();
+  const deadline = Date.now() + waitMs;
+  let handle;
+  for (let pause = 25; !handle; pause = Math.min(pause * 2, 1_000)) {
+    try {
+      handle = await open(path, "wx", 0o644);
+    } catch (error) {
+      if (errno(error) !== "EEXIST") throw error;
+      await breakStale(path);
+      if (Date.now() >= deadline) {
+        throw new ManifestLockError(`Another sakyti command is still changing ${MANIFEST_NAME} (it holds ${path}). Wait for it to finish, then run this again.`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, pause * (0.5 + Math.random() / 2)));
+    }
+  }
+  const held = handle;
+  const touch = setInterval(() => {
+    const now = new Date();
+    held.utimes(now, now).catch(() => undefined);
+  }, HEARTBEAT_MS);
+  try {
+    await held.writeFile(token);
+    return await work({
+      save: async (manifest) => {
+        if ((await lockToken(path)) !== token) {
+          throw new ManifestLockError(`${MANIFEST_NAME} was not saved: this command was suspended and another one took over ${path}. Run it again.`);
+        }
+        await writeInside(root, MANIFEST_NAME, new TextEncoder().encode(serializeManifest(manifest)));
+      },
+    });
+  } finally {
+    clearInterval(touch);
+    await held.close();
+    if ((await lockToken(path)) === token) await unlink(path);
+  }
+}
+
+/** Store one file's mapping in the manifest as it is now on disk, keeping every other entry. */
+export async function saveMapping(root: string, path: string, mapping: FileMapping): Promise<void> {
+  await withManifestLock(root, async (locked) => {
+    const current = await readManifestIn(root);
+    if (!current) throw new ManifestLockError(`${join(root, MANIFEST_NAME)} disappeared while it was being updated.`);
+    current.manifest.files[path] = mapping;
+    await locked.save(current.manifest);
+  });
 }

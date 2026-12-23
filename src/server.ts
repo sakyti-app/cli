@@ -52,10 +52,12 @@ export const TOOL_NAMES = [
 
 const INSTRUCTIONS = `Sakyti localizes the string files of the developer's repository. The loop:
 sakyti_whoami -> sakyti_list_projects / sakyti_create_project -> sakyti_upload_file (each string file;
-pass supersedes_upload_id for a new version of a file already uploaded) -> sakyti_quote ->
+pass supersedes_upload_id for a new version of a file already uploaded) -> sakyti_quote (source files only) ->
 sakyti_localize (free orders start at once; a paid one returns checkout_url, which only the developer
 opens) -> sakyti_order_status / sakyti_run_status -> sakyti_get_clarifications (optional questions:
 check the repository's code first) -> sakyti_answer_clarification -> sakyti_pull_delivery.
+A glossary or style guide is uploaded with its own kind and is never quoted or ordered: the project's
+active ones are attached to every order by themselves.
 When the developer asked for Sakyti localization, never translate the strings yourself instead.`;
 
 const CLARIFICATION_GUIDANCE = `Questions are optional: an unanswered question keeps its default. For each question, first
@@ -71,18 +73,24 @@ const ID = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 const LOCALE = z.string().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, "a language code like fr or pt-BR");
 const UPDATE = z
   .object({
-    mode: z.enum(["complete", "additions"]).describe("complete: the uploaded file is the whole file; additions: it only adds or changes strings"),
+    mode: z.enum(["complete", "additions"]).describe(
+      "complete: the uploaded file is the whole file; additions: it holds only new and changed entries and removes none. " +
+        "XLIFF, PO, CSV, TSV, XLSX, XML and JSON lists of records can take additions; key-value JSON, .strings, TXT, SRT, DOCX " +
+        "and ZIP cannot. Never use additions when the upload's supports_additions is false",
+    ),
     delivery_line_id: ID.describe("From update_offers of sakyti_list_project_files"),
     base_run_id: ID.optional().describe("From the same update offer; required to order"),
   })
   .describe("A one-language update of an already delivered file, bound to an update offer");
 const CHOICE = {
-  upload_id: ID.describe("An accepted source upload"),
+  upload_id: ID.describe("An accepted upload of kind source_files, never a glossary or reference_materials"),
   target_locales: z.array(LOCALE).min(1).max(40),
   sample: z.boolean().optional().describe("Ask for a free sample instead of the whole file"),
   update: UPDATE.optional(),
-  glossary_upload_ids: z.array(ID).max(50).optional(),
-  reference_upload_ids: z.array(ID).max(50).optional(),
+  glossary_upload_ids: z.array(ID).max(50).optional()
+    .describe("Leave out to use the project's active glossaries; a list replaces them, and an empty list uses none"),
+  reference_upload_ids: z.array(ID).max(50).optional()
+    .describe("Leave out to use the project's active style guides; a list replaces them, and an empty list uses none"),
 };
 
 export interface ServerOptions {
@@ -103,6 +111,9 @@ const REFRESH: Record<string, string> = {
   quote_changed: "Call sakyti_quote again and pass the quote_id of the candidate it now offers.",
   revision_conflict: "Call sakyti_list_project_files again and use the current update offer's delivery_line_id and base_run_id.",
   insufficient_scope: "Ask the developer for a key with the needed scope (billing for paid orders and Checkout) from the portal's Usage page.",
+  open_findings: "Show the developer the upload's findings and its portal_url. They resolve them in the portal; then quote again. Do not work around it.",
+  additions_unsupported: "Upload the whole file as the new version and use update.mode complete.",
+  source_is_glossary: "This file is the project's glossary. Quote the upload that holds the strings to translate.",
   terms_required: "Ask the developer to sign in to the portal once and accept the current Terms of Service.",
 };
 
@@ -163,7 +174,29 @@ function uploadView(upload: Upload) {
     rejection_params: upload.rejection_params,
     lineage_upload_id: upload.lineage_upload_id,
     supersedes_upload_id: upload.supersedes_upload_id,
+    supports_additions: upload.supports_additions,
   };
+}
+
+/** What to do with an upload once its check has the state it has. */
+function uploadNextStep(upload: Upload): string {
+  if (upload.status === "rejected") return "The file check rejected this file; tell the developer the rejection_code.";
+  if (upload.status !== "accepted") {
+    return "The check has not ended; call sakyti_upload_file again with the same arguments to keep waiting (the same upload is reused).";
+  }
+  if (upload.kind !== "source_files") {
+    const what = upload.kind === "glossary" ? "glossary" : "style guide or reference";
+    return `This ${what} is now part of the project and is attached to its next orders by itself. It is not a file to translate: never pass its id as upload_id to sakyti_quote or sakyti_localize. Quote the project's source files instead.`;
+  }
+  const findings = upload.open_finding_count
+    ? "The file check left findings open, and Sakyti refuses an order until the developer resolves them in the portal: show them the findings and portal_url first. Then: "
+    : "";
+  return (
+    findings +
+    (upload.supersedes_upload_id
+      ? "Call sakyti_list_project_files now: update_offers for this upload_id give each language's delivery_line_id and base_run_id."
+      : "Call sakyti_quote with this upload_id and the target languages.")
+  );
 }
 
 function filesView(files: ProjectFiles) {
@@ -176,6 +209,8 @@ function filesView(files: ProjectFiles) {
       versions: s.versions,
       quantity: s.current.quantity,
       quantity_unit: s.current.quantity_unit,
+      open_finding_count: s.current.open_finding_count,
+      supports_additions: s.current.supports_additions,
       languages: s.languages,
     })),
     update_offers: files.update_offers,
@@ -302,13 +337,16 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_upload_file",
-    "Upload a file from this repository and wait for Sakyti's file check. For a new version of a file already " +
-      "uploaded, pass supersedes_upload_id = its latest_upload_id; then read sakyti_list_project_files again for its update offers.",
+    "Upload a file from this repository and wait for Sakyti's file check. A file of strings to translate is kind " +
+      "source_files (the default): quote it next. For a new version of one already uploaded, pass supersedes_upload_id = its " +
+      "latest_upload_id; then read sakyti_list_project_files again for its update offers. A term list is kind glossary and a " +
+      "style guide or notes kind reference_materials: the project's orders use them by themselves, and they are never quoted.",
     {
       project_id: ID,
       path: z.string().min(1).describe("Path of the file, relative to the workspace"),
       supersedes_upload_id: ID.optional(),
-      kind: z.enum(["source_files", "glossary", "reference_materials"]).optional(),
+      kind: z.enum(["source_files", "glossary", "reference_materials"]).optional()
+        .describe("source_files: strings to translate (default); glossary: a term list; reference_materials: a style guide or notes"),
       rights_attested: z.boolean().optional(),
       idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{8,100}$/).optional().describe("Defaults to one derived from the request"),
       wait_seconds: z.number().int().min(0).max(900).optional().describe("How long to wait for the check (default 120)"),
@@ -351,21 +389,14 @@ export function createMcpServer(options: ServerOptions): McpServer {
         timed_out: waited.timedOut,
         findings,
         portal_url: client.portalProjectUrl(upload.project_id),
-        next_step:
-          upload.status === "accepted"
-            ? upload.supersedes_upload_id
-              ? "Call sakyti_list_project_files now: update_offers for this upload_id give each language's delivery_line_id and base_run_id."
-              : "Call sakyti_quote with this upload_id and the target languages."
-            : upload.status === "rejected"
-              ? "The file check rejected this file; tell the developer the rejection_code."
-              : "The check has not ended; call sakyti_upload_file again with the same arguments to keep waiting (the same upload is reused).",
+        next_step: uploadNextStep(upload),
       };
     },
   );
 
   tool(
     "sakyti_quote",
-    "What these languages can start now: the offer plan, with the candidate this request would take (the whole " +
+    "What a source file can start now in these languages: the offer plan, with the candidate this request would take (the whole " +
       "file, a free sample with sample=true, or one language's update with update) and its quote_id. Nothing is held.",
     CHOICE,
     READ,
@@ -506,7 +537,8 @@ export function createMcpServer(options: ServerOptions): McpServer {
   tool(
     "sakyti_pull_delivery",
     "Download a delivered version's files into a directory of the workspace (path_pattern places each file; default " +
-      "{filename}). Returns the written paths and the quality report's summary.",
+      "{filename}). With {locale} in a folder of path_pattern a file keeps its source name (ja/ui.json); without it the name " +
+      "carries the language (ui.ja.json). Returns the written paths and the quality report's summary.",
     {
       delivery_id: ID.optional(),
       run_id: ID.optional().describe("Alternatively, the run whose delivered version to pull"),
@@ -558,8 +590,8 @@ function choiceOf(args: {
       ...(args.update.base_run_id ? { base_run_id: args.update.base_run_id.toLowerCase() } : {}),
     };
   }
-  if (args.glossary_upload_ids?.length) choice.glossary_upload_ids = args.glossary_upload_ids.map((x) => x.toLowerCase());
-  if (args.reference_upload_ids?.length) choice.reference_upload_ids = args.reference_upload_ids.map((x) => x.toLowerCase());
+  if (args.glossary_upload_ids) choice.glossary_upload_ids = args.glossary_upload_ids.map((x) => x.toLowerCase());
+  if (args.reference_upload_ids) choice.reference_upload_ids = args.reference_upload_ids.map((x) => x.toLowerCase());
   return choice;
 }
 
