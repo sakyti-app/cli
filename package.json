@@ -1,6 +1,6 @@
 {
   "name": "@sakyti/cli",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "mcpName": "com.sakyti/localize",
   "description": "Sakyti localization from your terminal, your coding agent (MCP) and CI.",
   "homepage": "https://sakyti.com/agents",

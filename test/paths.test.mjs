@@ -1,14 +1,16 @@
 // Path containment and the pure planning functions the CLI, the MCP server and the Action share.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { SakytiUsageError } from "../dist/errors.js";
 import { globMatch } from "../dist/glob.js";
 import { ensureDirInside, protectedReason, relativeSegments, UnsafePathError, writeInside } from "../dist/paths.js";
-import { checkPattern, planUpdates, pulledName, renderPattern, serverFilename, startKey, uploadKey } from "../dist/workflow.js";
+import { checkPattern, planUpdates, pullDelivery, pulledName, renderPattern, serverFilename, startKey, uploadKey } from "../dist/workflow.js";
 
 async function sandbox() {
   const base = await realpath(await mkdtemp(join(tmpdir(), "sakyti-paths-")));
@@ -163,5 +165,92 @@ test("a pulled file drops the language the server added only where a folder name
   ];
   for (const [pattern, name, locale, source, expected] of cases) {
     assert.equal(pulledName(pattern, name, locale, source), expected, `${pattern} ${name}`);
+  }
+});
+
+test("pullDelivery derives {source_name} from detail.source_filename when options.values.sourceName is empty", async () => {
+  const payload = new TextEncoder().encode("fr: Start.\n");
+  const checksum = `sha256:${createHash("sha256").update(payload).digest("hex")}`;
+  const fakeClient = (sourceFilename) => ({
+    async getDelivery(id) {
+      return {
+        id,
+        status: "delivered",
+        expired: false,
+        target_locale: "fr",
+        version: 1,
+        superseded_by_id: null,
+        source_filename: sourceFilename,
+        open_questions: 0,
+        has_exceptions: false,
+        quality: { words_total: 1, words_clean: 1 },
+        files: [{ name: "ui.fr.json", checksum }],
+      };
+    },
+    async deliveryFile() {
+      return payload;
+    },
+    async deliveryReport() {
+      return { strings_total: 1, strings_delivered: 1, checks: [] };
+    },
+  });
+
+  // Plain filename populates {source_name} when options.values.sourceName is empty.
+  const { root: root1 } = await sandbox();
+  const r1 = await pullDelivery(fakeClient("ui.json"), "del-1", {
+    root: root1,
+    pattern: "{locale}/{source_name}/{filename}",
+    values: { sourceDir: "", sourceName: "" },
+    protect: true,
+  });
+  assert.deepEqual(r1.written, ["fr/ui.json/ui.json"]);
+  assert.equal(await readFile(join(root1, "fr/ui.json/ui.json"), "utf8"), "fr: Start.\n");
+
+  // POSIX and Windows path prefixes strip to the basename.
+  for (const rawName of ["app/locales/ui.json", "app\\locales\\ui.json"]) {
+    const { root } = await sandbox();
+    const res = await pullDelivery(fakeClient(rawName), "del-2", {
+      root,
+      pattern: "{source_name}_{filename}",
+      values: { sourceDir: "", sourceName: "" },
+      protect: true,
+    });
+    assert.deepEqual(res.written, ["ui.json_ui.fr.json"]);
+    assert.equal(await readFile(join(root, "ui.json_ui.fr.json"), "utf8"), "fr: Start.\n");
+  }
+
+  // Explicit options.values.sourceName takes precedence over detail.source_filename.
+  const { root: root3 } = await sandbox();
+  const r3 = await pullDelivery(fakeClient("server.json"), "del-3", {
+    root: root3,
+    pattern: "{source_name}_{filename}",
+    values: { sourceDir: "", sourceName: "local.json" },
+    protect: true,
+  });
+  assert.deepEqual(r3.written, ["local.json_ui.fr.json"]);
+
+  // Null source_filename is allowed when {source_name} is unused, and refused with
+  // SakytiUsageError before writing any files whenever {source_name} is requested.
+  const { root: root4 } = await sandbox();
+  const r4 = await pullDelivery(fakeClient(null), "del-4", {
+    root: root4,
+    pattern: "{locale}/{filename}",
+    values: { sourceDir: "", sourceName: "" },
+    protect: true,
+  });
+  assert.deepEqual(r4.written, ["fr/ui.json"]);
+
+  for (const pattern of ["{source_name}_{filename}", "{locale}/{source_name}/{filename}"]) {
+    const { root } = await sandbox();
+    await assert.rejects(
+      pullDelivery(fakeClient(null), "del-5", {
+        root,
+        pattern,
+        values: { sourceDir: "", sourceName: "" },
+        protect: true,
+      }),
+      SakytiUsageError,
+    );
+    assert.deepEqual(await readdir(root), []);
   }
 });

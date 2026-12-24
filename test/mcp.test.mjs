@@ -230,6 +230,15 @@ test("pull writes inside the requested folder and refuses traversal and protecte
     const { strings_delivered, words_total, open_questions } = pulled.body.report;
     assert.deepEqual([strings_delivered, words_total, open_questions], [2, 6, 1]);
 
+    const pulledWithSourceName = await mcp.call("sakyti_pull_delivery", {
+      delivery_id: ok.runs[0].delivery_id,
+      out_dir: "by-source",
+      path_pattern: "{locale}/{source_name}/{filename}",
+    });
+    assert.equal(pulledWithSourceName.isError, false, JSON.stringify(pulledWithSourceName.body));
+    assert.deepEqual(pulledWithSourceName.body.written, ["by-source/fr/ui.json/ui.json"]);
+    assert.equal(await readFile(join(workspace, "by-source/fr/ui.json/ui.json"), "utf8"), "fr: Start the engine.\n");
+
     const traversal = await mcp.call("sakyti_pull_delivery", { delivery_id: bad.runs[0].delivery_id, out_dir: "i18n" });
     assert.equal(traversal.isError, true);
     assert.match(traversal.body.hint, /unsafe/);

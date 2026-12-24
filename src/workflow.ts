@@ -666,10 +666,19 @@ export function pulledName(pattern: string, name: string, locale: string, source
   return name.slice(0, name.length - file.length) + stem.slice(0, -suffixed.length) + extension;
 }
 
+/** The basename of a server-reported source filename, stripping any directory prefix. */
+function sourceBasename(sourceFilename: string | null): string {
+  if (!sourceFilename) return "";
+  const normalized = sourceFilename.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slash = normalized.lastIndexOf("/");
+  return slash < 0 ? normalized : normalized.slice(slash + 1);
+}
+
 /** The repository-relative destination of one delivered file. */
 export function renderPattern(pattern: string, filename: string, values: PatternValues): string {
   relativeSegments(filename);
   if (values.sourceDir) relativeSegments(values.sourceDir);
+  if (values.sourceName) relativeSegments(values.sourceName);
   relativeSegments(values.locale);
   let text = pattern;
   if (!values.sourceDir) text = text.replace(/\{source_dir\}\/?/g, "");
@@ -705,7 +714,17 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
   if (detail.expired) throw new SakytiDeliveryError("content_expired", `Delivery ${detail.id} is past its retention period; its files are gone.`);
   if (detail.files.length === 0) throw new SakytiDeliveryError("nothing_to_download", `Delivery ${detail.id} has no downloadable files.`);
 
-  const values: PatternValues = { ...options.values, locale: detail.target_locale };
+  const sourceName = options.values.sourceName || sourceBasename(detail.source_filename);
+  if (options.pattern.includes("{source_name}") && !sourceName) {
+    throw new SakytiUsageError(
+      `The output pattern ${JSON.stringify(options.pattern)} uses {source_name}, but delivery ${detail.id} has no source filename.`,
+    );
+  }
+  const values: PatternValues = {
+    ...options.values,
+    sourceName,
+    locale: detail.target_locale,
+  };
   const targets: PullTarget[] = [];
   const seen = new Set<string>();
   for (const file of detail.files) {

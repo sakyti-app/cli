@@ -917,3 +917,22 @@ test("pull keeps the delivered files when the quality report is down, and says s
     assert.deepEqual([written.length, deliveries.map((d) => d.report)], [3, [null, null, null]]);
   }
 });
+
+test("pull <delivery_id> populates {source_name} from detail.source_filename", async () => {
+  const { app, repo } = await twoUiFiles();
+  const order = fake.makeOrder(app, ["fr"], "start", 0, null);
+  fake.finish(order.runs[0]);
+  const result = await sakyti(repo, [
+    "pull",
+    order.runs[0].delivery_id,
+    "--out",
+    "out",
+    "--out-pattern",
+    "{locale}/{source_name}/{filename}",
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(join(repo, "out/fr/ui.json/ui.json"), "utf8"),
+    "fr: Start the engine.\nOpen the map.\n",
+  );
+});
