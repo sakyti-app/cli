@@ -357,7 +357,7 @@ function refused(path: string, code: string, message: string, upload: Upload | n
 }
 
 /** The quote inputs of these languages' updates: `update` for one language, `updates` for several. */
-function updateChoice(updates: LocaleUpdateChoice[]): Choice {
+export function updateChoice(updates: LocaleUpdateChoice[]): Choice {
   const target_locales = updates.map((u) => u.target_locale);
   if (updates.length > 1) return { target_locales, updates };
   const [{ target_locale: _locale, ...update }] = updates as [LocaleUpdateChoice];

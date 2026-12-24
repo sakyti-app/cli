@@ -20,7 +20,7 @@ import { SakytiClient } from "./client.js";
 import { resolveCredentials } from "./config.js";
 import { hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import { canonicalSource, ensureDirInside, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
-import type { Choice, Order, ProjectFiles, QuestionDetail, StartChoice, Upload } from "./types.js";
+import type { Candidate, Choice, LocaleUpdateChoice, Order, ProjectFiles, QuestionDetail, StartChoice, UpdateChoice, UpdateMode, UpdateSeries, Upload } from "./types.js";
 import { USER_AGENT, VERSION } from "./version.js";
 import {
   describeQuantities,
@@ -31,6 +31,7 @@ import {
   sha256Hex,
   pick,
   startKey,
+  updateChoice,
   uploadKey,
   waitForUpload,
 } from "./workflow.js";
@@ -54,7 +55,7 @@ const INSTRUCTIONS = `Sakyti localizes the string files of the developer's repos
 sakyti_whoami -> sakyti_list_projects / sakyti_create_project -> sakyti_upload_file (each string file;
 pass supersedes_upload_id for a new version of a file already uploaded) -> sakyti_quote (source files only) ->
 sakyti_localize (free orders start at once; a paid one returns checkout_url, which only the developer
-opens) -> sakyti_order_status / sakyti_run_status -> sakyti_get_clarifications (optional questions:
+opens; a new version updates all its delivered languages in one order, with updates) -> sakyti_order_status / sakyti_run_status -> sakyti_get_clarifications (optional questions:
 check the repository's code first) -> sakyti_answer_clarification -> sakyti_pull_delivery.
 A glossary or style guide is uploaded with its own kind and is never quoted or ordered: the project's
 active ones are attached to every order by themselves.
@@ -71,22 +72,32 @@ recommended_option, and wait for their decision before answering.`;
 
 const ID = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/, "a UUID");
 const LOCALE = z.string().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, "a language code like fr or pt-BR");
+const UPDATE_MODE = z.enum(["complete", "additions"]).describe(
+  "complete: the uploaded file is the whole file; additions: it holds only new and changed entries and removes none. " +
+    "XLIFF, PO, CSV, TSV, XLSX, XML and JSON lists of records can take additions; key-value JSON, .strings, TXT, SRT, DOCX " +
+    "and ZIP cannot. Never use additions when the upload's supports_additions is false",
+);
+const OFFER = {
+  delivery_line_id: ID.describe("From update_offers of sakyti_list_project_files"),
+  base_run_id: ID.optional().describe("From the same update offer; required to order"),
+};
 const UPDATE = z
-  .object({
-    mode: z.enum(["complete", "additions"]).describe(
-      "complete: the uploaded file is the whole file; additions: it holds only new and changed entries and removes none. " +
-        "XLIFF, PO, CSV, TSV, XLSX, XML and JSON lists of records can take additions; key-value JSON, .strings, TXT, SRT, DOCX " +
-        "and ZIP cannot. Never use additions when the upload's supports_additions is false",
-    ),
-    delivery_line_id: ID.describe("From update_offers of sakyti_list_project_files"),
-    base_run_id: ID.optional().describe("From the same update offer; required to order"),
-  })
+  .object({ mode: UPDATE_MODE, ...OFFER })
   .describe("A one-language update of an already delivered file, bound to an update offer");
+const UPDATES = z
+  .array(z.object({ target_locale: LOCALE, mode: UPDATE_MODE.optional(), ...OFFER }))
+  .min(1)
+  .max(40)
+  .describe(
+    "The update of one or more delivered languages to this upload, in one quote and one order: one entry per language, from " +
+      "its update offer. mode is complete when left out, and the same for every entry. To order, pass candidate.updates of the quote",
+  );
 const CHOICE = {
   upload_id: ID.describe("An accepted upload of kind source_files, never a glossary or reference_materials"),
-  target_locales: z.array(LOCALE).min(1).max(40),
+  target_locales: z.array(LOCALE).min(1).max(40).optional().describe("Required, except with updates, which names its own languages"),
   sample: z.boolean().optional().describe("Ask for a free sample instead of the whole file"),
   update: UPDATE.optional(),
+  updates: UPDATES.optional(),
   glossary_upload_ids: z.array(ID).max(50).optional()
     .describe("Leave out to use the project's active glossaries; a list replaces them, and an empty list uses none"),
   reference_upload_ids: z.array(ID).max(50).optional()
@@ -112,7 +123,7 @@ const REFRESH: Record<string, string> = {
   revision_conflict: "Call sakyti_list_project_files again and use the current update offer's delivery_line_id and base_run_id.",
   insufficient_scope: "Ask the developer for a key with the needed scope (billing for paid orders and Checkout) from the portal's Usage page.",
   open_findings: "Show the developer the upload's findings and its portal_url. They resolve them in the portal; then quote again. Do not work around it.",
-  additions_unsupported: "Upload the whole file as the new version and use update.mode complete.",
+  additions_unsupported: "Upload the whole file as the new version and update it with mode complete.",
   source_is_glossary: "This file is the project's glossary. Quote the upload that holds the strings to translate.",
   terms_required: "Ask the developer to sign in to the portal once and accept the current Terms of Service.",
 };
@@ -400,25 +411,37 @@ export function createMcpServer(options: ServerOptions): McpServer {
   tool(
     "sakyti_quote",
     "What a source file can start now in these languages: the offer plan, with the candidate this request would take (the whole " +
-      "file, a free sample with sample=true, or one language's update with update) and its quote_id. Nothing is held.",
+      "file, a free sample with sample=true, or the update of delivered languages with updates) and its quote_id. An update's " +
+      "candidate.updates holds what to order; unchanged_targets are languages this version changes nothing in. Nothing is held.",
     CHOICE,
     READ,
     async (args, client) => {
-      const plan = await client.quote(args.upload_id, choiceOf(args));
-      const picked = pick(plan, args.update ? "update" : args.sample ? "sample" : "full");
+      const choice = choiceOf(args);
+      const plan = await client.quote(args.upload_id, choice);
+      const picked = pick(plan, updatesOf(choice).length ? "update" : args.sample ? "sample" : "full");
       if ("refusal" in picked) {
         return { plan, candidate: null, refused: picked.refusal, next_step: hintOf(picked.refusal, picked.params) };
       }
       const { candidate } = picked;
       const { subtotal_minor: due, currency } = candidate.price;
+      const named =
+        candidate.mode === "update"
+          ? "mode update, this quote_id and updates set to candidate.updates (no target_locales)"
+          : `mode ${candidate.mode} and this quote_id`;
       return {
         plan,
-        candidate: { mode: candidate.mode, quote_id: candidate.quote_id, scope: candidate.scope, price: candidate.price },
+        candidate: {
+          mode: candidate.mode,
+          quote_id: candidate.quote_id,
+          scope: candidate.scope,
+          price: candidate.price,
+          ...orderableUpdates(candidate),
+        },
         amount: formatMoney(due, currency),
         quantity: describeQuantities(quantities(candidate)),
         next_step: due
-          ? `A paid order: call sakyti_localize with mode ${candidate.mode} and this quote_id; it returns checkout_url for the developer to confirm in their browser.`
-          : `Free: call sakyti_localize with mode ${candidate.mode} and this quote_id to start at once.`,
+          ? `A paid order: call sakyti_localize once with ${named}; it returns checkout_url for the developer to confirm in their browser.`
+          : `Free: call sakyti_localize once with ${named} to start at once.`,
       };
     },
   );
@@ -426,8 +449,8 @@ export function createMcpServer(options: ServerOptions): McpServer {
   tool(
     "sakyti_localize",
     "Start the candidate just quoted: pass its mode and quote_id. Free orders start at once. A paid order waits " +
-      "for payment and returns checkout_url: show it to the developer only. Retrying the same request answers the " +
-      "same order (start_key).",
+      "for payment and returns checkout_url: show it to the developer only. An update of several languages is one order with " +
+      "one checkout_url: pass the quote's candidate.updates as updates. Retrying the same request answers the same order (start_key).",
     {
       ...CHOICE,
       mode: z.enum(["sample", "full", "update"]).describe("The quoted candidate's mode"),
@@ -442,23 +465,17 @@ export function createMcpServer(options: ServerOptions): McpServer {
       const key = args.start_key ?? startKey(uploadId, choice, args.mode);
       const base = { upload_id: uploadId, expected_revision: 0 as const, quote_id: args.quote_id, country_if_unset: null };
       const common = { ...base, start_key: key, rights_attested: Boolean(args.rights_attested) };
-      const update = choice.update;
-      if (args.mode === "update" && !update?.base_run_id) {
-        throw new SakytiUsageError("An update needs update.base_run_id from its update offer.");
+      const updates = updatesOf(choice);
+      if ((args.mode === "update") !== updates.length > 0) {
+        throw new SakytiUsageError("Mode update goes with updates (or update), and no other mode does.");
       }
       const start: StartChoice =
         args.mode === "sample"
           ? { ...common, mode: "sample" }
           : args.mode === "full"
             ? { ...common, mode: "full", restart_line_id: null }
-            : {
-                ...common,
-                mode: "update",
-                action: update!.mode,
-                series_line_id: update!.delivery_line_id,
-                base_run_id: update!.base_run_id!,
-              };
-      const { update: _update, ...inputs } = choice;
+            : { ...common, mode: "update", ...updateStart(updates) };
+      const { update: _update, updates: _updates, ...inputs } = choice;
       return orderView(await client.startOrder(args.upload_id, { ...inputs, start }));
     },
   );
@@ -579,23 +596,92 @@ export function createMcpServer(options: ServerOptions): McpServer {
   return server;
 }
 
+type UpdateArgs = { mode?: UpdateMode | undefined; delivery_line_id: string; base_run_id?: string | undefined };
+
 function choiceOf(args: {
-  target_locales: string[];
-  update?: { mode: "complete" | "additions"; delivery_line_id: string; base_run_id?: string | undefined } | undefined;
+  target_locales?: string[] | undefined;
+  update?: UpdateArgs | undefined;
+  updates?: (UpdateArgs & { target_locale: string })[] | undefined;
   glossary_upload_ids?: string[] | undefined;
   reference_upload_ids?: string[] | undefined;
 }): Choice {
-  const choice: Choice = { target_locales: args.target_locales };
-  if (args.update) {
-    choice.update = {
-      mode: args.update.mode,
-      delivery_line_id: args.update.delivery_line_id.toLowerCase(),
-      ...(args.update.base_run_id ? { base_run_id: args.update.base_run_id.toLowerCase() } : {}),
-    };
-  }
+  const choice = args.updates ? severalOf(args.updates, args) : oneOf(args);
   if (args.glossary_upload_ids) choice.glossary_upload_ids = args.glossary_upload_ids.map((x) => x.toLowerCase());
   if (args.reference_upload_ids) choice.reference_upload_ids = args.reference_upload_ids.map((x) => x.toLowerCase());
   return choice;
+}
+
+/** The languages asked for, with one language's update when `update` names it. */
+function oneOf(args: { target_locales?: string[] | undefined; update?: UpdateArgs | undefined }): Choice {
+  if (!args.target_locales) throw new SakytiUsageError("Pass target_locales, or updates to update delivered languages.");
+  if (args.update && args.target_locales.length !== 1) {
+    throw new SakytiUsageError("update names one language; pass updates with one entry per language to update several.");
+  }
+  return { target_locales: args.target_locales, ...(args.update ? { update: updateOf(args.update) } : {}) };
+}
+
+/** Every named language's update, for one quote and one order. */
+function severalOf(
+  updates: (UpdateArgs & { target_locale: string })[],
+  beside: { target_locales?: string[] | undefined; update?: UpdateArgs | undefined },
+): Choice {
+  if (beside.update) throw new SakytiUsageError("Pass update or updates, not both.");
+  const named = updates.map((u) => ({ ...updateOf(u), target_locale: u.target_locale }));
+  const locales = new Set(named.map((u) => u.target_locale));
+  if (locales.size !== named.length) throw new SakytiUsageError("updates names a language twice; pass one entry per language.");
+  const asked = new Set(beside.target_locales ?? locales);
+  if (asked.size !== locales.size || [...asked].some((locale) => !locales.has(locale))) {
+    throw new SakytiUsageError("target_locales and updates name different languages; leave target_locales out.");
+  }
+  if (new Set(named.map((u) => u.mode)).size > 1) {
+    throw new SakytiUsageError("One upload is either the whole file or additions: give every entry of updates the same mode.");
+  }
+  return updateChoice(named);
+}
+
+function updateOf(update: UpdateArgs): UpdateChoice {
+  return {
+    mode: update.mode ?? "complete",
+    delivery_line_id: update.delivery_line_id.toLowerCase(),
+    ...(update.base_run_id ? { base_run_id: update.base_run_id.toLowerCase() } : {}),
+  };
+}
+
+/** Each language's update of `choice`, however many it names. */
+function updatesOf(choice: Choice): LocaleUpdateChoice[] {
+  if (choice.updates) return choice.updates;
+  return choice.update ? choice.target_locales.map((target_locale) => ({ ...choice.update!, target_locale })) : [];
+}
+
+/** An update candidate's languages as sakyti_localize takes them, and those with nothing to order. */
+function orderableUpdates(candidate: Candidate) {
+  if (candidate.mode !== "update") return {};
+  const updates = candidate.series.map((s) => ({
+    target_locale: s.target_locale,
+    mode: candidate.action,
+    delivery_line_id: s.series_line_id,
+    base_run_id: s.base_run_id,
+  }));
+  return { updates, unchanged_targets: candidate.unchanged_targets };
+}
+
+/** The Start of these updates: the first language's series, and every language's when there are several. */
+function updateStart(updates: LocaleUpdateChoice[]) {
+  const series = updates.map(({ target_locale, delivery_line_id, base_run_id }) => {
+    if (!base_run_id) {
+      throw new SakytiUsageError(
+        `The update of ${target_locale} needs base_run_id: pass candidate.updates of the quote, or take it from the update offer.`,
+      );
+    }
+    return { target_locale, series_line_id: delivery_line_id, base_run_id };
+  });
+  const [first] = series as [UpdateSeries];
+  return {
+    action: updates[0]!.mode,
+    series_line_id: first.series_line_id,
+    base_run_id: first.base_run_id,
+    ...(series.length > 1 ? { series } : {}),
+  };
 }
 
 export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promise<void> {

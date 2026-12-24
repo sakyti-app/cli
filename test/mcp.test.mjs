@@ -24,6 +24,7 @@ beforeEach(() => {
   fake.checkoutFails = false;
   fake.openFindings = new Map();
   fake.additions = new Map();
+  fake.unchangedLocales = new Set();
 });
 
 async function connect(workspace, env = { SAKYTI_API_KEY: fake.key, SAKYTI_BASE_URL: fake.url }) {
@@ -136,7 +137,7 @@ test("upload, quote and a paid order: checkout_url goes to the developer, retrie
   }
 });
 
-test("a new version's update offers are read after acceptance and ordered per language", async () => {
+test("a new version's update offers are read after acceptance and one language's is ordered with update", async () => {
   const project = fake.project();
   const first = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
   const series = fake.delivered(first, "fr");
@@ -159,6 +160,129 @@ test("a new version's update offers are read after acceptance and ordered per la
     const run = await mcp.call("sakyti_run_status", { run_id: order.body.runs[0].run_id });
     assert.equal(run.body.status, "succeeded");
     assert.ok(run.body.delivery_id);
+  } finally {
+    await mcp.close();
+  }
+});
+
+/** A project whose ui.json is delivered in `locales` and has a newer accepted version, with its update offers. */
+async function newerVersion(mcp, locales) {
+  const project = fake.project();
+  const first = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  for (const locale of locales) fake.delivered(first, locale);
+  const uploaded = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "ui.json", supersedes_upload_id: first.id });
+  const { update_offers } = (await mcp.call("sakyti_list_project_files", { project_id: project.id })).body;
+  assert.deepEqual(update_offers.map((o) => o.target_locale), locales);
+  return { upload_id: uploaded.body.upload.id, offers: update_offers };
+}
+const targets = (offers) => offers.map(({ target_locale, delivery_line_id }) => ({ target_locale, delivery_line_id }));
+
+test("several languages' updates are one quote, one order and one Checkout", async () => {
+  fake.paidLocales = new Set(["fr", "de", "ja"]);
+  const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
+  try {
+    const { upload_id, offers } = await newerVersion(mcp, ["fr", "de", "ja"]);
+    // Only what the offers page is asked for: the quote fills in each mode and base run.
+    const quote = await mcp.call("sakyti_quote", { upload_id, updates: targets(offers) });
+    assert.equal(quote.isError, false, JSON.stringify(quote.body));
+    const { candidate } = quote.body;
+    assert.deepEqual([candidate.mode, quote.body.amount, candidate.unchanged_targets], ["update", "$36.00", []]);
+    assert.deepEqual(
+      candidate.updates,
+      offers.map((o) => ({ target_locale: o.target_locale, mode: "complete", delivery_line_id: o.delivery_line_id, base_run_id: o.base_run_id })),
+    );
+
+    const args = { upload_id, mode: candidate.mode, quote_id: candidate.quote_id, updates: candidate.updates };
+    const order = await mcp.call("sakyti_localize", args);
+    assert.equal(order.isError, false, JSON.stringify(order.body));
+    assert.deepEqual([order.body.purpose, order.body.status, order.body.subtotal_minor], ["update", "awaiting_payment", 3600]);
+    assert.deepEqual(order.body.target_locales, ["fr", "de", "ja"]);
+    assert.match(order.body.checkout_url, /^https:\/\/checkout\.stripe\.com\//);
+
+    assert.equal(fake.sent("POST", /\/quote$/).length, 1);
+    const [sent, ...more] = fake.sent("POST", /\/orders$/);
+    assert.deepEqual(more, []);
+    assert.deepEqual(
+      sent.json.start.series,
+      offers.map((o) => ({ target_locale: o.target_locale, series_line_id: o.series_line_id, base_run_id: o.base_run_id })),
+    );
+    const retried = await mcp.call("sakyti_localize", args);
+    assert.deepEqual([retried.body.order_id, retried.body.replayed], [order.body.order_id, true]);
+    assert.equal([...fake.orders.values()].filter((o) => o.upload_id === upload_id).length, 1);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("a language the new version changes nothing in is named and left out of the order", async () => {
+  fake.unchangedLocales = new Set(["de"]);
+  const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
+  try {
+    const { upload_id, offers } = await newerVersion(mcp, ["fr", "de", "ja"]);
+    const { candidate } = (await mcp.call("sakyti_quote", { upload_id, updates: targets(offers) })).body;
+    assert.deepEqual(candidate.unchanged_targets, ["de"]);
+    assert.deepEqual(candidate.updates.map((u) => u.target_locale), ["fr", "ja"]);
+    const order = await mcp.call("sakyti_localize", { upload_id, mode: "update", quote_id: candidate.quote_id, updates: candidate.updates });
+    assert.equal(order.isError, false, JSON.stringify(order.body));
+    assert.deepEqual(order.body.runs.map((r) => [r.target_locale, r.kind]), [["fr", "update"], ["ja", "update"]]);
+
+    fake.unchangedLocales = new Set(["de"]);
+    const nothing = await mcp.call("sakyti_quote", { upload_id, updates: targets(offers).slice(1, 2) });
+    assert.deepEqual([nothing.body.candidate, nothing.body.refused], [null, "no_work"]);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("updates with one entry is the one-language update, and additions reaches the order", async () => {
+  const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
+  try {
+    const { upload_id, offers } = await newerVersion(mcp, ["fr"]);
+    const [{ base_run_id, delivery_line_id }] = offers;
+    const updates = [{ target_locale: "fr", mode: "additions", delivery_line_id, base_run_id }];
+    const { candidate } = (await mcp.call("sakyti_quote", { upload_id, updates })).body;
+    assert.deepEqual(candidate.updates, updates);
+    const order = await mcp.call("sakyti_localize", { upload_id, mode: "update", quote_id: candidate.quote_id, updates });
+    assert.equal(order.isError, false, JSON.stringify(order.body));
+    const [{ json }] = fake.sent("POST", /\/orders$/);
+    const { action, series_line_id, series } = json.start;
+    assert.deepEqual([json.target_locales, action, series_line_id, json.start.base_run_id], [["fr"], "additions", delivery_line_id, base_run_id]);
+    assert.equal(series, undefined);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("updates that contradict themselves or lack a base run are refused before any order", async () => {
+  const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
+  try {
+    const { upload_id, offers } = await newerVersion(mcp, ["fr", "de"]);
+    const [fr, de] = offers.map(({ target_locale, delivery_line_id, base_run_id }) => ({ target_locale, delivery_line_id, base_run_id }));
+    const { target_locale: _locale, ...one } = { ...fr, mode: "complete" };
+    const refused = {
+      "both forms": { updates: [fr], update: one },
+      "one update, two languages": { target_locales: ["fr", "de"], update: one },
+      "a language twice": { updates: [fr, fr] },
+      "other target_locales": { updates: [fr, de], target_locales: ["fr", "ja"] },
+      "two modes": { updates: [fr, { ...de, mode: "additions" }] },
+      "no language": {},
+    };
+    for (const [name, args] of Object.entries(refused)) {
+      for (const [tool, more] of [["sakyti_quote", {}], ["sakyti_localize", { mode: "update", quote_id: "q_x" }]]) {
+        const { isError, body } = await mcp.call(tool, { upload_id, ...args, ...more });
+        assert.deepEqual([isError, body.error?.code], [true, "refused_locally"], `${tool}: ${name}`);
+      }
+    }
+    const order = (args) => mcp.call("sakyti_localize", { upload_id, quote_id: "q_x", ...args });
+    const { base_run_id: _run, ...unbound } = de;
+    const incomplete = [{ mode: "update", updates: [fr, unbound] }, { mode: "full", updates: [fr, de] }, { mode: "update", target_locales: ["fr"] }];
+    for (const args of incomplete) assert.equal((await order(args)).body.error?.code, "refused_locally", JSON.stringify(args));
+    assert.equal(fake.sent("POST", /\/(quote|orders)$/).length, 0);
+
+    // A series the server does not offer is the server's refusal, with what to do next.
+    const stale = await mcp.call("sakyti_quote", { upload_id, updates: [fr, { ...de, delivery_line_id: fr.delivery_line_id }] });
+    assert.equal(stale.body.error.code, "revision_conflict");
+    assert.match(stale.body.next_step, /sakyti_list_project_files/);
   } finally {
     await mcp.close();
   }

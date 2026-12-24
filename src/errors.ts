@@ -62,7 +62,7 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   revision_conflict: () =>
     "The update's base is no longer the current delivered version. Read the project's files " +
     "again for the current update offer.",
-  update_single_locale: () => "An update covers exactly one target language per request.",
+  update_single_locale: () => "`update` names one target language. Pass several languages' updates in `updates`.",
   invalid_request: (_, field) => `The request was refused as invalid${field ? ` (field: ${field})` : ""}.`,
   empty_file: () => "The file is empty.",
   select_current_option: () =>

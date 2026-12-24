@@ -63,9 +63,14 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
   unpaid order the developer must cancel in the portal first): tell the developer, never work
   around it. `quote_changed` means quote again.
 - A new version of a delivered file: only after it is accepted, call `sakyti_list_project_files` and
-  take the `update_offers` whose `upload_id` is this upload. Quote and order each language
-  separately with `update: {mode: "complete", delivery_line_id, base_run_id}` from its offer.
-  Use `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO, CSV, TSV,
+  take the `update_offers` whose `upload_id` is this upload. Quote all the languages to update together:
+  `sakyti_quote` with `updates: [{target_locale, delivery_line_id, base_run_id}, ...]`, one entry per
+  language from its offer, and no `target_locales`. Then call `sakyti_localize` once with `mode: "update"`,
+  the candidate's `quote_id`, and `updates` set to the candidate's `updates`. That is one order, and one
+  `checkout_url` when it is paid. The candidate's `updates` leave out its `unchanged_targets`: languages this
+  version changes nothing in, which are not ordered or charged.
+  Each entry's `mode` is `complete` when left out, and every entry has the same one. Use
+  `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO, CSV, TSV,
   XLSX, XML and JSON lists of records can take it; key-value JSON, `.strings`, TXT, SRT, DOCX and ZIP cannot,
   nor can an upload whose `supports_additions` is false.
   A language with no offer (still running, never delivered, only sampled, or the file changed again)
@@ -119,8 +124,12 @@ npx -y @sakyti/cli verify ui.csv --source-column English --target-column French 
   bilingual file or as a pair. Tables need `--source-column` and `--target-column`, and a pair of
   tables also needs `--key-column`. The limit is 300 strings and 256 KiB per audit.
 - `--mechanical-only` runs the structural checks (placeholders, markup, missing strings).
-  `--agent` adds an AI review of meaning, terms and register, which has a daily quota. The default is
-  `--agent`, or `--mechanical-only` when `CI` is set.
+  `--agent` adds an AI review of meaning, terms and register. The default is `--agent`, or
+  `--mechanical-only` when `CI` is set.
+- AI reviews are limited: until a card has been authorized for one of the workspace's orders, a workspace has
+  5 in any 30 days. Daily limits also apply, with or without a card. Repeating the same audit returns its
+  stored report and uses none. Structural checks do not use this quota: when it is used up, run
+  `--mechanical-only`.
 - Exit status: 0 clean, 1 defects found, 2 invalid arguments, 3 quota used up or review still
   running. `--fail-on certain|any|none` chooses which findings exit 1; `--json` prints the report.
 - The key must not be limited to selected projects. `--mechanical-only` needs `read`; `--agent` also needs `write`.
