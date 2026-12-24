@@ -280,6 +280,22 @@ export class SakytiTransportError extends Error {
   }
 }
 
+/** A delivered version that cannot be pulled: rejected, expired, without files, or damaged in transit. */
+export class SakytiDeliveryError extends Error {
+  override readonly name = "SakytiDeliveryError";
+
+  constructor(
+    readonly code: "delivery_rejected" | "content_expired" | "nothing_to_download" | "checksum_mismatch",
+    message: string,
+  ) {
+    super(message);
+  }
+
+  toJSON(): Record<string, unknown> {
+    return { code: this.code, message: this.message };
+  }
+}
+
 /** A local refusal before anything is sent: bad configuration, bad arguments or an unsafe path. */
 export class SakytiUsageError extends Error {
   override readonly name = "SakytiUsageError";

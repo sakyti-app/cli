@@ -81,14 +81,19 @@ npx -y @sakyti/cli pull --out-pattern "locales/{locale}/{filename}"   # locales/
 ```
 
 `push` sends a changed file as the next version of the same file and orders only the update of
-what changed, per language. A language that cannot be updated now (still running, never delivered,
-changed again elsewhere) is reported, never re-ordered at full price. A full order happens only for
+what changed. The languages of one file are updated in one order, so a paid update has one Checkout link.
+A language this version changes nothing in is named and left out of the order. A language that cannot be
+updated now (still running, never delivered, changed again elsewhere) is reported, never re-ordered at full price. A full order happens only for
 a file Sakyti has not seen, or with `--mode full`. The project's active glossaries and style guides are
 attached to every order.
 
 If the file check leaves findings open, `push` uploads the file, orders nothing, prints how many findings are
 open and exits 3. Resolve them in the portal and run the command it prints, or add `--allow-warnings` to order
 anyway.
+
+`pull` exits 1 and writes nothing of a version whose download fails its checksum, that is past its retention
+period, or that has no files to download. With `--json` the refusal is one document,
+`{"error": {"code", "message"}}`.
 
 Paid orders never charge a card from the CLI: they print a Stripe Checkout link that you open
 yourself. Free orders and samples start at once. A paid order needs the workspace's billing country: save it once

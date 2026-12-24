@@ -24,8 +24,10 @@ beforeEach(() => {
   fake.answerConflict = null;
   fake.checkReads = 1;
   fake.failLocales = new Set();
+  fake.unchangedLocales = new Set();
   fake.checkoutFails = false;
   fake.openFindings = new Map();
+  fake.corruptFiles = false;
 });
 
 const sakyti = (cwd, args, env = {}) =>
@@ -726,17 +728,153 @@ test("a push whose second file loses its connection still reports the first file
   assert.equal(body.error.code, "no_answer");
 });
 
-test("an order whose answer never arrives is recorded beside the other languages' orders", async () => {
+test("an order whose answer never arrives is recorded beside the next file's order", async () => {
   const { repo } = await twoUiFiles();
+  await writeFile(join(repo, "web/ui.json"), "Quit the big game.\n");
   const orderedBefore = fake.orders.size;
   fake.failNext = [{ method: "POST", pattern: /\/orders$/, cut: true, times: 4 }];
-  const result = await sakyti(repo, ["push", "app/ui.json", "--json"]); // fr is lost, de is ordered
+  const result = await sakyti(repo, ["push", "app/ui.json", "web/ui.json", "--json"]); // app's order is lost
   assert.equal(result.status, 3, result.stderr);
-  const [fr, de] = JSON.parse(result.stdout).results[0].results;
-  assert.deepEqual([fr.locales, fr.error.code], [["fr"], "no_answer"]);
-  assert.deepEqual([de.locales, de.order.status], [["de"], "completed"]);
+  const [app, web] = JSON.parse(result.stdout).results;
+  assert.deepEqual([app.results[0].locales, app.results[0].error.code], [["fr", "de"], "no_answer"]);
+  assert.deepEqual([web.results[0].action, web.results.at(-1).order.status], ["skip", "completed"]);
   assert.equal(fake.orders.size, orderedBefore + 1);
 });
+
+test("a changed file's languages are updated by one quote and one order with one Checkout", async () => {
+  for (const json of [false, true]) {
+    const { app, fr, repo } = await twoUiFiles();
+    const de = fake.series.get(`${app.lineage_upload_id}|de`);
+    fake.paidLocales = new Set(["fr", "de"]);
+    const before = fake.orders.size;
+
+    const result = await sakyti(repo, ["push", "app/ui.json", ...(json ? ["--json"] : [])]);
+
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const quotes = fake.sent("POST", /\/quote$/);
+    const orders = fake.sent("POST", /\/orders$/);
+    assert.deepEqual([quotes.length, orders.length, fake.orders.size - before], [1, 1, 1]);
+    assert.deepEqual(quotes[0].json, {
+      target_locales: ["fr", "de"],
+      updates: [
+        { mode: "complete", target_locale: "fr", delivery_line_id: fr.seriesId, base_run_id: fr.baseRunId },
+        { mode: "complete", target_locale: "de", delivery_line_id: de.seriesId, base_run_id: de.baseRunId },
+      ],
+    });
+    const { target_locales: targets, start, ...rest } = orders[0].json;
+    assert.deepEqual([targets, rest], [["fr", "de"], {}]);
+    assert.deepEqual(
+      [start.mode, start.action, start.quote_id, start.series_line_id, start.base_run_id],
+      ["update", "complete", quotes[0].response.update.quote_id, fr.seriesId, fr.baseRunId],
+    );
+    assert.deepEqual(start.series, [
+      { target_locale: "fr", series_line_id: fr.seriesId, base_run_id: fr.baseRunId },
+      { target_locale: "de", series_line_id: de.seriesId, base_run_id: de.baseRunId },
+    ]);
+    const order = [...fake.orders.values()].at(-1);
+    if (json) {
+      const [{ outcome, results }] = JSON.parse(result.stdout).results;
+      assert.equal(outcome, "ordered");
+      assert.deepEqual(results.map((r) => [r.locales, r.action, r.order.id]), [[["fr", "de"], "update", order.id]]);
+      assert.match(results[0].order.checkout_url, /^https:\/\/checkout\.stripe\.com\//);
+    } else {
+      assert.match(result.stdout, new RegExp(`fr, de: update order ${order.id} awaits payment of \\$24\\.00`));
+      assert.equal(result.stdout.match(/checkout\.stripe\.com/g).length, 1);
+    }
+  }
+});
+
+test("a language the new version does not change is skipped, and the others are ordered in one order", async () => {
+  for (const json of [false, true]) {
+    const { project, app, fr, repo } = await twoUiFiles();
+    fake.delivered(app, "it");
+    fake.paidLocales = new Set(["fr", "it"]);
+    fake.unchangedLocales = new Set(["de"]);
+    const it = fake.series.get(`${app.lineage_upload_id}|it`);
+
+    const result = await sakyti(repo, ["push", "app/ui.json", "--target", "fr,de,it", ...(json ? ["--json"] : [])]);
+
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const [quote, ...requotes] = fake.sent("POST", /\/quote$/);
+    assert.deepEqual([quote.json.target_locales, requotes], [["fr", "de", "it"], []]);
+    const orders = fake.sent("POST", /\/orders$/);
+    assert.deepEqual(orders.map((o) => o.json.target_locales), [["fr", "it"]]);
+    assert.deepEqual(orders[0].json.start.series, [
+      { target_locale: "fr", series_line_id: fr.seriesId, base_run_id: fr.baseRunId },
+      { target_locale: "it", series_line_id: it.seriesId, base_run_id: it.baseRunId },
+    ]);
+    const order = [...fake.orders.values()].filter((o) => o.project_id === project.id).at(-1);
+    if (json) {
+      const [{ outcome, results }] = JSON.parse(result.stdout).results;
+      assert.equal(outcome, "ordered");
+      assert.deepEqual(results.map((r) => [r.locales, r.action, r.code, r.order?.id]), [
+        [["de"], "skip", "no_work", undefined],
+        [["fr", "it"], "update", undefined, order.id],
+      ]);
+    } else {
+      assert.match(result.stdout, /de: this version changes nothing in the delivered de file/);
+      assert.match(result.stdout, new RegExp(`fr, it: update order ${order.id} awaits payment of \\$24\\.00`));
+    }
+  }
+});
+
+test("one changed language left of a batch is ordered alone, and a rerun with none left orders nothing", async () => {
+  const { fr, repo } = await twoUiFiles();
+  fake.unchangedLocales = new Set(["de"]);
+  const first = await sakyti(repo, ["push", "app/ui.json"]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const [{ json }] = fake.sent("POST", /\/orders$/);
+  assert.deepEqual([json.target_locales, json.start.series_line_id, json.start.base_run_id], [["fr"], fr.seriesId, fr.baseRunId]);
+  assert.ok(!("series" in json.start));
+
+  const again = await sakyti(repo, ["push", "app/ui.json", "--target", "de"]);
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /de: this version changes nothing/);
+  assert.equal(fake.sent("POST", /\/orders$/).length, 1);
+});
+
+test("a one-language update names it with update, never updates or series", async () => {
+  const { repo } = await twoUiFiles();
+  const result = await sakyti(repo, ["push", "app/ui.json", "--target", "de"]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const [quote] = fake.sent("POST", /\/quote$/);
+  assert.ok(quote.json.update && !("updates" in quote.json));
+  assert.ok(!("series" in fake.sent("POST", /\/orders$/)[0].json.start));
+});
+
+test("a refused batched update is one JSON result naming every language it covered", async () => {
+  const { repo } = await twoUiFiles();
+  fake.failNext = [{ method: "POST", pattern: /\/orders$/, status: 409, times: 1, body: { code: "quote_changed", params: {}, field: null } }];
+  const result = await sakyti(repo, ["push", "app/ui.json", "--json"]);
+  assert.equal(result.status, 3, result.stderr);
+  const [{ outcome, results }] = JSON.parse(result.stdout).results;
+  assert.equal(outcome, "uploaded");
+  assert.deepEqual(results.map((r) => [r.locales, r.error.code]), [[["fr", "de"], "quote_changed"]]);
+});
+
+const UNUSABLE = [
+  ["checksum_mismatch", () => (fake.corruptFiles = true), /does not match its checksum/],
+  ["content_expired", (delivery) => (delivery.expired = true), /past its retention period/],
+  ["delivery_rejected", (delivery) => (delivery.status = "rejected"), /was rejected/],
+  ["nothing_to_download", (delivery) => (delivery.files = []), /has no downloadable files/],
+];
+for (const [code, spoil, message] of UNUSABLE) {
+  test(`pull of a delivery refused as ${code} exits 1, writes nothing, and prints one JSON error with --json`, async () => {
+    const { fr, repo } = await twoUiFiles();
+    spoil(fake.deliveries.get(fr.deliveryId));
+
+    const plain = await sakyti(repo, ["pull", fr.deliveryId, "--out", "out"]);
+    assert.deepEqual([plain.status, plain.stdout], [1, ""], plain.stderr);
+    assert.match(plain.stderr, message);
+
+    const json = await sakyti(repo, ["pull", fr.deliveryId, "--out", "out", "--json"]);
+    assert.equal(json.status, 1, json.stderr);
+    const { error, ...rest } = JSON.parse(json.stdout);
+    assert.deepEqual([error.code, rest], [code, {}]);
+    assert.match(error.message, message);
+    assert.deepEqual(await readdir(join(repo, "out")), []);
+  });
+}
 
 test("init --create run again after every answer was lost finishes the one project it made", async () => {
   const repo = await scratch({ "ui.json": "Start.\n" });

@@ -18,7 +18,7 @@ import * as z from "zod";
 
 import { SakytiClient } from "./client.js";
 import { resolveCredentials } from "./config.js";
-import { hintOf, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import { canonicalSource, ensureDirInside, isInside, protectedReason, toRel, UnsafePathError } from "./paths.js";
 import type { Choice, Order, ProjectFiles, QuestionDetail, StartChoice, Upload } from "./types.js";
 import { USER_AGENT, VERSION } from "./version.js";
@@ -150,6 +150,9 @@ function failure(error: unknown): CallToolResult {
       },
       true,
     );
+  }
+  if (error instanceof SakytiDeliveryError) {
+    return text({ error: { code: error.code }, hint: error.message }, true);
   }
   if (error instanceof SakytiUsageError || error instanceof UnsafePathError) {
     return text({ error: { code: "refused_locally" }, hint: error.message }, true);

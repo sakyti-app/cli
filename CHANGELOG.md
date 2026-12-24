@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.6 (2026-12-24)
+
+- Batch multi-language file updates in `sakyti push` into one quote, one order, and one Stripe Checkout payment (single `$0.50` minimum, 100% first + 50% additional languages upfront).
+- Exclude unchanged target languages cleanly in batched updates instead of blocking remaining targets; exit `0` when all targets are already up to date.
+- Return exit status `1` with valid `--json` output (instead of usage error exit `2`) on `sakyti pull` SHA-256 checksum mismatches, expired deliveries, and unavailable/rejected deliveries.
+
+## 0.1.5 (2026-12-24)
+
+- Make `sakyti init --create` idempotent, refine `sakyti verify` allowance/estimate wording, and harden `sakyti pull` against report outages.
+
 ## 0.1.4 (2026-12-23)
 
 - Drop duplicate locale suffix on `sakyti pull` when output pattern already includes `{locale}` in a folder.

@@ -8,7 +8,9 @@
  *    the new bytes are uploaded with `supersedes_upload_id` = that version, under an idempotency
  *    key derived from the request, and the upload is polled until `accepted` or `rejected`.
  * 2. Only after acceptance are the project's files read again; each target language's update is
- *    bound to the offer for exactly that upload: its `delivery_line_id` and `base_run_id`.
+ *    bound to the offer for exactly that upload: its `delivery_line_id` and `base_run_id`. All of
+ *    them are quoted together, and those this version changes are ordered together, so a paid
+ *    update is one order and one Checkout.
  * 3. A language with no such offer is reported with the reason the files page shows (busy,
  *    stale, ambiguous, never delivered, sample only, ended) and is never ordered at full price.
  *    A full order is placed only for a file no mapping names, and only when the project has no
@@ -20,7 +22,7 @@
 import { createHash } from "node:crypto";
 
 import type { SakytiClient } from "./client.js";
-import { hintOf, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import type { FileMapping } from "./manifest.js";
 import { commitWrite, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
 import {
@@ -30,6 +32,7 @@ import {
   type Order,
   type Candidate,
   type OfferPlan,
+  type LocaleUpdateChoice,
   type StartChoice,
   type ProjectFiles,
   type Upload,
@@ -88,6 +91,7 @@ export function startKey(uploadId: string, choice: Choice, mode: string): string
           base_run_id: choice.update.base_run_id ?? null,
         }
       : null,
+    updates: choice.updates?.map((u) => ({ ...u, base_run_id: u.base_run_id ?? null })),
     selected_pages: [...(choice.selected_pages ?? [])],
     glossary_upload_ids: [...(choice.glossary_upload_ids ?? [])],
     reference_upload_ids: [...(choice.reference_upload_ids ?? [])],
@@ -145,9 +149,10 @@ export function pick(plan: OfferPlan, wanted: Wanted): Picked {
   return { refusal: "offer_mismatch", params: { kind: plan.kind } };
 }
 
-/** The Start of a candidate, by its own mode and quote id. */
+/** The Start of a candidate of `choice`, by its own mode and quote id. */
 export function startOf(
   uploadId: string,
+  choice: Choice,
   candidate: Candidate,
   key: string,
   consent: Pick<PushOptions, "rightsAttested" | "allowWarnings">,
@@ -163,8 +168,9 @@ export function startOf(
   };
   if (candidate.mode === "sample") return { ...common, mode: "sample" };
   if (candidate.mode === "full") return { ...common, mode: "full", restart_line_id: candidate.restart_line_id };
-  const { action, series_line_id, base_run_id } = candidate;
-  return { ...common, mode: "update", action, series_line_id, base_run_id };
+  const { action, series_line_id, base_run_id, series } = candidate;
+  const start = { ...common, mode: "update" as const, action, series_line_id, base_run_id };
+  return choice.updates ? { ...start, series } : start;
 }
 
 /** Poll delays: 0.5 s, 1 s, 2 s, then every 5 s. */
@@ -231,6 +237,7 @@ export type SkipCode =
   | "sample_only"
   | "ended"
   | "no_offer"
+  | "no_work"
   | "up_to_date";
 
 export type LocalePlan =
@@ -247,6 +254,7 @@ const SKIP_MESSAGES: Record<SkipCode, (locale: string) => string> = {
   sample_only: (l) => `${l}: only a sample of this file was delivered in ${l}; updates continue full deliveries`,
   ended: (l) => `${l}: the last order of this file in ${l} ended without a current delivery`,
   no_offer: (l) => `${l}: the delivered version cannot take an update now (it may have expired, or an update is pending); see the portal`,
+  no_work: (l) => `${l}: this version changes nothing in the delivered ${l} file, so there is nothing to order`,
   up_to_date: (l) => `${l}: already delivered for this version`,
 };
 
@@ -348,33 +356,58 @@ function refused(path: string, code: string, message: string, upload: Upload | n
   return { path, outcome: "refused", upload, mapping: null, refusal: { code, message }, results: [] };
 }
 
+/** The quote inputs of these languages' updates: `update` for one language, `updates` for several. */
+function updateChoice(updates: LocaleUpdateChoice[]): Choice {
+  const target_locales = updates.map((u) => u.target_locale);
+  if (updates.length > 1) return { target_locales, updates };
+  const [{ target_locale: _locale, ...update }] = updates as [LocaleUpdateChoice];
+  return { target_locales, update };
+}
+
+function skipped(locale: string, code: SkipCode): LocaleResult {
+  return { locales: [locale], action: "skip", code, message: SKIP_MESSAGES[code](locale) };
+}
+
+/** Quote `choice` and order what the quote offers: its order's result, and a skip for each language
+ * of an update that this version changes nothing in. */
 async function order(
   ctx: PushContext,
   uploadId: string,
   choice: Choice,
   action: Exclude<LocaleResult["action"], "skip">,
   options: PushOptions,
-): Promise<LocaleResult> {
+): Promise<LocaleResult[]> {
   const result: LocaleResult = { locales: choice.target_locales, action };
+  const results: LocaleResult[] = [result];
   try {
     const plan = await ctx.client.quote(uploadId, choice);
     result.quote = plan;
+    if (action === "update" && plan.kind === "blocked" && plan.reason === "no_work") {
+      return choice.target_locales.map((locale) => skipped(locale, "no_work"));
+    }
+    const unchanged = plan.kind === "update_only" ? plan.update.unchanged_targets : [];
+    if (unchanged.length) {
+      results.unshift(...unchanged.map((locale) => skipped(locale, "no_work")));
+      const { target_locales: _locales, updates = [], ...attachments } = choice;
+      choice = { ...attachments, ...updateChoice(updates.filter((u) => !unchanged.includes(u.target_locale))) };
+      result.locales = choice.target_locales;
+    }
     const picked = pick(plan, action);
     if ("refusal" in picked) {
       const params = picked.params;
       result.error = { status: 409, code: picked.refusal, hint: hintOf(picked.refusal, params), params };
-      return result;
+      return results;
     }
     result.candidate = picked.candidate;
-    const { update: _update, ...inputs } = choice;
+    const { update: _update, updates: _updates, ...inputs } = choice;
     const key = startKey(uploadId, choice, action);
-    const start = startOf(uploadId, picked.candidate, key, options);
+    const start = startOf(uploadId, choice, picked.candidate, key, options);
     result.order = await ctx.client.startOrder(uploadId, { ...inputs, start });
   } catch (error) {
     if (error instanceof SakytiTransportError) {
       // Recorded like a refusal, so what was already ordered for other languages is still reported.
       result.error = { status: 0, code: "no_answer", hint: `${error.message}. ${error.hint}`, params: {} };
-      return result;
+      return results;
     }
     if (!(error instanceof SakytiApiError)) throw error;
     result.error = { status: error.status, code: error.code, hint: error.hint, params: error.params };
@@ -388,7 +421,7 @@ async function order(
       }
     }
   }
-  return result;
+  return results;
 }
 
 /**
@@ -504,28 +537,29 @@ export async function pushFile(
     const locales = options.locales.length
       ? options.locales
       : [...new Set(after.update_offers.filter((o) => o.upload_id === upload.id).map((o) => o.target_locale))];
+    const updates: LocaleUpdateChoice[] = [];
     for (const plan of planUpdates(after, lineage, upload.id, locales, fresh)) {
       if (plan.action === "skip") {
-        results.push({ locales: [plan.locale], action: "skip", code: plan.code, message: plan.message });
-        continue;
+        results.push(skipped(plan.locale, plan.code));
+      } else {
+        updates.push({
+          mode: options.updateMode,
+          target_locale: plan.locale,
+          delivery_line_id: plan.deliveryLineId,
+          base_run_id: plan.baseRunId,
+        });
       }
-      if (held) {
-        withheld = true;
-        continue;
-      }
-      const choice: Choice = {
-        target_locales: [plan.locale],
-        update: { mode: options.updateMode, delivery_line_id: plan.deliveryLineId, base_run_id: plan.baseRunId },
-        ...attachments,
-      };
-      results.push(await order(ctx, upload.id, choice, "update", options));
+    }
+    if (updates.length && held) withheld = true;
+    else if (updates.length) {
+      results.push(...(await order(ctx, upload.id, { ...updateChoice(updates), ...attachments }, "update", options)));
     }
   } else if (options.locales.length && (fresh || options.mode === "full")) {
     if (held) {
       withheld = true;
     } else {
       const choice: Choice = { target_locales: [...options.locales], ...attachments };
-      results.push(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options));
+      results.push(...(await order(ctx, upload.id, choice, options.sample ? "sample" : "full", options)));
     }
   }
 
@@ -662,13 +696,14 @@ export interface PullOptions {
  * the way that leads anywhere else, inside the root or outside it, is refused. Every file's
  * checksum is verified before it is written, and a refusal of any file writes none of them. The
  * quality report is read after the files are written: when it cannot be, the version still stands.
+ * A version that cannot be pulled, or a download that arrives damaged, is a `SakytiDeliveryError`.
  */
 export async function pullDelivery(client: SakytiClient, deliveryId: string, options: PullOptions): Promise<PullResult> {
   checkPattern(options.pattern);
   const detail = await client.getDelivery(deliveryId);
-  if (detail.status === "rejected") throw new SakytiUsageError(`Delivery ${detail.id} was rejected; it has no files to pull.`);
-  if (detail.expired) throw new SakytiUsageError(`Delivery ${detail.id} is past its retention period; its files are gone.`);
-  if (detail.files.length === 0) throw new SakytiUsageError(`Delivery ${detail.id} has no downloadable files.`);
+  if (detail.status === "rejected") throw new SakytiDeliveryError("delivery_rejected", `Delivery ${detail.id} was rejected; it has no files to pull.`);
+  if (detail.expired) throw new SakytiDeliveryError("content_expired", `Delivery ${detail.id} is past its retention period; its files are gone.`);
+  if (detail.files.length === 0) throw new SakytiDeliveryError("nothing_to_download", `Delivery ${detail.id} has no downloadable files.`);
 
   const values: PatternValues = { ...options.values, locale: detail.target_locale };
   const targets: PullTarget[] = [];
@@ -699,7 +734,7 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
     const bytes = await client.deliveryFile(detail.id, target.name);
     const expected = target.checksum.startsWith("sha256:") ? target.checksum.slice(7) : target.checksum;
     if (sha256Hex(bytes) !== expected.toLowerCase()) {
-      throw new SakytiUsageError(`The download of ${target.name} does not match its checksum; nothing was written.`);
+      throw new SakytiDeliveryError("checksum_mismatch", `The download of ${target.name} does not match its checksum; nothing was written.`);
     }
     downloaded.push({ target, bytes });
   }

@@ -6,7 +6,9 @@
 // first order (200) or `409 start_key_conflict`; a Start must name a candidate of the current
 // offer plan by mode and quote_id, else `409 quote_changed`; a Start on an upload with open findings
 // is `409 open_findings` unless it carries `allow_warnings`; an order whose request leaves an
-// attachment list out takes the project's active ones; a repeated creation_key answers the first
+// attachment list out takes the project's active ones; an update names one language (`update`) or one
+// entry per target locale (`updates`, and `start.series` to order), and is refused while the file has
+// an unpaid order (`409 payment_pending`); a repeated creation_key answers the first
 // project (201) or `409 creation_key_conflict`.
 // Every request is recorded, so tests assert on what the client actually sent.
 
@@ -42,12 +44,14 @@ export class FakeSakyti {
     this.failNext = [];
     this.onAccepted = null; // (upload) => void, called once when an upload's check accepts it
     this.suppressOffers = new Set(); // target locales whose update offers the files page hides
+    this.unchangedLocales = new Set(); // target locales whose update the new version has no work for
     this.failLocales = new Set(); // target locales whose runs end `failed` instead of delivering
     // Stripe stays down after a paid order is admitted: every answer to that order's POST is
     // `503 stripe_unavailable` naming `order_id` and `payment_id`, as `public_api.orders.checkout` does.
     this.checkoutFails = false;
     this.answerConflict = null; // code a question's answer is refused with (409)
     this.deliveryNames = null; // (upload, locale) => [names]
+    this.corruptFiles = false; // delivered bytes arrive different from their checksum
     this.autoComplete = true; // runs succeed when their order or run is read
     this.whoamiBody = null;
   }
@@ -264,17 +268,30 @@ export class FakeSakyti {
     return { mode, quote_id: "q_" + sha(JSON.stringify(facts)).slice(0, 24), scope, price };
   }
 
+  /** Each language's update of a request: `update` names one, `updates` one per target locale. */
+  updatesOf(choice) {
+    if (choice.updates) return choice.updates;
+    return choice.update ? [{ ...choice.update, target_locale: choice.target_locales[0] }] : [];
+  }
+
   /** The offer plan: an update, a choice when some locale is paid, else the whole file free. */
   planOf(upload, choice) {
     const base = { project_id: upload.project_id, upload_id: upload.id, revision: 0, country: "US", allowance: { snapshot: "s", text: { limit: 3000, held: 0, used: 0, remaining: 3000 }, pages: { kind: "finite", policy: "verified", limit: 3, held: 0, used: 0, remaining: 3 } } };
-    if (choice.update) {
-      const series = this.series.get(`${upload.lineage_upload_id}|${choice.target_locales[0]}`);
-      const target = {
-        action: choice.update.mode,
-        series_line_id: choice.update.delivery_line_id,
-        base_run_id: choice.update.base_run_id ?? series?.baseRunId ?? null,
-      };
-      const update = { ...this.candidate(upload, choice, "update", target), ...target };
+    const asked = this.updatesOf(choice);
+    if (asked.length) {
+      // Quoted and ordered without the languages this version changes nothing in.
+      const updates = asked.filter((u) => !this.unchangedLocales.has(u.target_locale));
+      if (!updates.length) return { ...base, kind: "blocked", reason: "no_work", recovery: "replace_file" };
+      const unchanged_targets = asked.map((u) => u.target_locale).filter((l) => this.unchangedLocales.has(l));
+      choice = { ...choice, target_locales: updates.map((u) => u.target_locale) };
+      const series = updates.map((u) => ({
+        target_locale: u.target_locale,
+        series_line_id: u.delivery_line_id,
+        base_run_id: u.base_run_id ?? this.series.get(`${upload.lineage_upload_id}|${u.target_locale}`)?.baseRunId ?? null,
+      }));
+      const [{ series_line_id, base_run_id }] = series;
+      const target = { action: updates[0].mode, series_line_id, base_run_id, series };
+      const update = { ...this.candidate(upload, choice, "update", target), ...target, unchanged_targets };
       return { ...base, kind: "update_only", selected: "update", update };
     }
     const sample = this.candidate(upload, choice, "sample");
@@ -522,14 +539,29 @@ export class FakeSakyti {
       if (!upload) return null;
       const body = record.json;
       const start = body.start;
-      const choice = m[2] === "quote" ? body : { ...body, start: undefined, update: start?.mode === "update" ? { mode: start.action, delivery_line_id: start.series_line_id, base_run_id: start.base_run_id } : undefined };
+      const ordered = (s) => ({ mode: start.action, delivery_line_id: s.series_line_id, base_run_id: s.base_run_id });
+      const choice = m[2] === "quote" ? body : { ...body, start: undefined };
+      if (start?.mode === "update") {
+        if (start.series) choice.updates = start.series.map((s) => ({ ...ordered(s), target_locale: s.target_locale }));
+        else choice.update = ordered(start);
+      }
       if (choice.update && choice.target_locales.length !== 1) return err(422, "update_single_locale", {}, "target_locales");
-      if (choice.update) {
-        const s = this.series.get(`${upload.lineage_upload_id}|${choice.target_locales[0]}`);
-        const offered = s && s.seriesId === choice.update.delivery_line_id && s.state === "delivered";
-        const extra = this.extraOffers.some((o) => o.delivery_line_id === choice.update.delivery_line_id);
+      const updates = this.updatesOf(choice);
+      if (updates.length && updates.map((u) => u.target_locale).join() !== choice.target_locales.join()) {
+        return err(422, "invalid_request", {}, "updates");
+      }
+      if (start?.series && (start.series[0].series_line_id !== start.series_line_id || start.series[0].base_run_id !== start.base_run_id)) {
+        return err(422, "invalid_request", {}, "start.series");
+      }
+      for (const update of updates) {
+        const s = this.series.get(`${upload.lineage_upload_id}|${update.target_locale}`);
+        const offered = s && s.seriesId === update.delivery_line_id && s.state === "delivered";
+        const extra = this.extraOffers.some((o) => o.delivery_line_id === update.delivery_line_id);
         if (!offered && !extra) return err(409, "revision_conflict");
-        if (choice.update.base_run_id && s && s.baseRunId !== choice.update.base_run_id) return err(409, "revision_conflict");
+        if (update.base_run_id && s && s.baseRunId !== update.base_run_id) return err(409, "revision_conflict");
+        // One unpaid order at a time holds the file, in whatever language it is.
+        const waiting = [...this.orders.values()].find((o) => o.upload_id === upload.id && o.status === "awaiting_payment");
+        if (waiting && !this.startKeys.has(start?.start_key)) return err(409, "payment_pending");
       }
       if (m[2] === "quote") return [200, this.planOf(upload, choice)];
       const fingerprint = JSON.stringify({ ...body, start: { ...start, start_key: undefined }, upload: upload.id });
@@ -550,7 +582,7 @@ export class FakeSakyti {
       if (!named || named.quote_id !== start.quote_id) return err(409, "quote_changed", { kind: plan.kind });
       const subtotal = named.price.subtotal_minor;
       const purpose = start.mode === "update" ? "update" : start.mode === "sample" && plan.kind === "choice" ? "sample" : "start";
-      const order = this.makeOrder(upload, choice.target_locales, purpose, subtotal, choice.update ?? null);
+      const order = this.makeOrder(upload, choice.target_locales, purpose, subtotal, updates.length ? updates : null);
       order._attached = this.attached(upload, choice);
       this.startKeys.set(start.start_key, { fingerprint, orderId: order.id });
       if (order.requires_payment && this.checkoutFails) {
@@ -621,7 +653,7 @@ export class FakeSakyti {
       if (d.expired) return err(410, "content_expired");
       const name = decodeURIComponent(m[2]);
       const file = d._files.find((f) => f.name === name);
-      return file ? [200, file.bytes] : null;
+      return file ? [200, this.corruptFiles ? Buffer.concat([file.bytes, Buffer.from("x")]) : file.bytes] : null;
     }
     return null;
   }

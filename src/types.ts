@@ -163,11 +163,21 @@ export interface FullCandidate extends CandidateBase {
   mode: "full";
   restart_line_id: string | null;
 }
+/** The delivered series one language of an update continues. */
+export interface UpdateSeries {
+  target_locale: string;
+  series_line_id: string;
+  base_run_id: string;
+}
 export interface UpdateCandidate extends CandidateBase {
   mode: "update";
   action: UpdateMode;
+  /** The first language's series; `series` lists every ordered language's, in the order asked for. */
   series_line_id: string;
   base_run_id: string;
+  series: UpdateSeries[];
+  /** Languages asked for that this version changes nothing in: not priced, and not to be ordered. */
+  unchanged_targets: string[];
 }
 export type Candidate = SampleCandidate | FullCandidate | UpdateCandidate;
 
@@ -211,10 +221,18 @@ export interface UpdateChoice {
   base_run_id?: string | null;
 }
 
+/** One language of an update that covers several. */
+export interface LocaleUpdateChoice extends UpdateChoice {
+  target_locale: string;
+}
+
 /** The inputs a quote is asked for. */
 export interface Choice {
   target_locales: string[];
+  /** One language's update. */
   update?: UpdateChoice | null;
+  /** An update of two or more languages in one order: one entry per target locale, in their order. */
+  updates?: LocaleUpdateChoice[];
   selected_pages?: number[];
   /** Left out, the server attaches the project's active files; a list, even empty, replaces them. */
   glossary_upload_ids?: string[];
@@ -236,7 +254,14 @@ interface StartBase {
 export type StartChoice =
   | (StartBase & { mode: "sample" })
   | (StartBase & { mode: "full"; restart_line_id: string | null })
-  | (StartBase & { mode: "update"; action: UpdateMode; series_line_id: string; base_run_id: string });
+  | (StartBase & {
+      mode: "update";
+      action: UpdateMode;
+      series_line_id: string;
+      base_run_id: string;
+      /** Every language's series, sent when the order updates two or more. */
+      series?: UpdateSeries[];
+    });
 
 export interface OrderBody {
   target_locales: string[];

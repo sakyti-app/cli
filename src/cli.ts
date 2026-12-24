@@ -14,7 +14,7 @@ import { parseArgs } from "node:util";
 
 import { SakytiClient } from "./client.js";
 import { resolveCredentials } from "./config.js";
-import { ManifestLockError, SakytiApiError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { ManifestLockError, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import {
   checkLocale,
   findManifest,
@@ -121,15 +121,17 @@ const OPTIONS = {
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
 
-/** What ends a command with status 1: a refusal, no whole answer, an unsafe path, or a held lock. */
-type Failure = SakytiApiError | SakytiTransportError | UnsafePathError | ManifestLockError;
+/** What ends a command with status 1: a refusal, no whole answer, an unusable delivery, an unsafe path, or a held lock. */
+type Failure = SakytiApiError | SakytiTransportError | SakytiDeliveryError | UnsafePathError | ManifestLockError;
 
 function isFailure(error: unknown): error is Failure {
-  return [SakytiApiError, SakytiTransportError, UnsafePathError, ManifestLockError].some((kind) => error instanceof kind);
+  return [SakytiApiError, SakytiTransportError, SakytiDeliveryError, UnsafePathError, ManifestLockError].some((kind) => error instanceof kind);
 }
 
 function failureJson(error: Failure): Record<string, unknown> {
-  if (error instanceof SakytiApiError || error instanceof SakytiTransportError) return error.toJSON();
+  if (error instanceof SakytiApiError || error instanceof SakytiTransportError || error instanceof SakytiDeliveryError) {
+    return error.toJSON();
+  }
   return { code: error instanceof UnsafePathError ? "unsafe_path" : "mapping_locked", message: error.message };
 }
 
@@ -444,7 +446,7 @@ function localeLine(result: LocaleResult): string {
 
 function needsAttention(result: PushResult): boolean {
   if (result.outcome === "refused" || result.outcome === "rejected" || result.outcome === "timeout") return true;
-  return result.results.some((r) => r.error || (r.action === "skip" && r.code !== "up_to_date"));
+  return result.results.some((r) => r.error || (r.action === "skip" && r.code !== "up_to_date" && r.code !== "no_work"));
 }
 
 async function push(io: Io, values: Values, files: string[]): Promise<number> {
