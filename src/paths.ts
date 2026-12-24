@@ -11,7 +11,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 
 export class UnsafePathError extends Error {
@@ -172,8 +172,43 @@ export async function planWrite(root: string, segments: string[]): Promise<Plann
   return { dir, missing: [], name, rel: toRel(root, destination) };
 }
 
-/** Write `bytes` where `plan` says, creating missing directories one at a time. */
-export async function commitWrite(root: string, plan: PlannedWrite, bytes: Uint8Array): Promise<string> {
+export interface StagedWrite {
+  plan: PlannedWrite;
+  dir: string;
+  destination: string;
+  temporary: string;
+}
+
+/** Verify `destination` is still a safe regular-file target inside `root` right before write/rename. */
+async function assertSafeDestination(root: string, dir: string, plan: PlannedWrite, protect: boolean): Promise<string> {
+  const real = await realpath(dir);
+  if (!isInside(root, real)) throw new UnsafePathError(plan.rel, "the directory resolves outside the root");
+  const destination = join(real, plan.name);
+  const actualRel = toRel(root, destination);
+  if (actualRel !== plan.rel) {
+    throw new UnsafePathError(plan.rel, `a symlink on the way redirects ${plan.rel} to ${actualRel}`);
+  }
+  if (protect) {
+    const reason = protectedReason(actualRel);
+    if (reason) throw new UnsafePathError(actualRel, reason);
+  }
+  const info = await lstat(destination).catch((error: unknown) => {
+    if (errno(error) === "ENOENT") return null;
+    throw error;
+  });
+  if (info && (info.isSymbolicLink() || !info.isFile())) {
+    throw new UnsafePathError(plan.rel, "the destination became a symlink or a directory");
+  }
+  return destination;
+}
+
+/** Create missing directories, validate destination safety, and write `bytes` to a sibling temp file. */
+export async function stageWrite(
+  root: string,
+  plan: PlannedWrite,
+  bytes: Uint8Array,
+  protect = false,
+): Promise<StagedWrite> {
   let dir = plan.dir;
   for (const segment of plan.missing) {
     const next = join(dir, segment);
@@ -188,30 +223,154 @@ export async function commitWrite(root: string, plan: PlannedWrite, bytes: Uint8
     }
     dir = next;
   }
+  const destination = await assertSafeDestination(root, dir, plan, protect);
   const real = await realpath(dir);
-  if (!isInside(root, real)) throw new UnsafePathError(plan.rel, "the directory resolves outside the root");
-  const destination = join(real, plan.name);
   const temporary = join(real, `.${plan.name}.sakyti-${randomBytes(6).toString("hex")}.tmp`);
   const handle = await open(temporary, "wx", 0o644);
   try {
     await handle.writeFile(bytes);
-  } finally {
-    await handle.close();
-  }
-  try {
-    const info = await lstat(destination).catch((error: unknown) => {
-      if (errno(error) === "ENOENT") return null;
-      throw error;
-    });
-    if (info && (info.isSymbolicLink() || !info.isFile())) {
-      throw new UnsafePathError(plan.rel, "the destination became a symlink or a directory");
-    }
-    await rename(temporary, destination);
   } catch (error) {
+    await handle.close().catch(() => undefined);
     await unlink(temporary).catch(() => undefined);
     throw error;
   }
-  return destination;
+  await handle.close();
+  return { plan, dir: real, destination, temporary };
+}
+
+export interface CommitHooks {
+  /** Called right after each staged item is renamed into place, before the next item is validated. */
+  afterCommitItem?: (destination: string, index: number) => Promise<void> | void;
+}
+
+/** Back up an existing regular file at `destination` to a sibling temp path before overwriting it. */
+async function backupExistingFile(dir: string, plan: PlannedWrite, destination: string): Promise<string | null> {
+  const backup = join(dir, `.${plan.name}.sakyti-${randomBytes(6).toString("hex")}.bak`);
+  try {
+    await link(destination, backup);
+  } catch (error) {
+    const code = errno(error);
+    if (code === "ENOENT") return null;
+    if (
+      code !== "EPERM" &&
+      code !== "EISDIR" &&
+      code !== "ENOTSUP" &&
+      code !== "ENOSYS" &&
+      code !== "EXDEV" &&
+      code !== "EMLINK"
+    ) {
+      throw error;
+    }
+    const info = await lstat(destination).catch((statErr: unknown) => {
+      if (errno(statErr) === "ENOENT") return null;
+      throw statErr;
+    });
+    if (!info) return null;
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new UnsafePathError(plan.rel, "the destination became a symlink or a directory");
+    }
+    const handle = await open(backup, "wx", info.mode & 0o777);
+    try {
+      await handle.writeFile(await readFile(destination));
+    } catch (copyErr) {
+      await handle.close().catch(() => undefined);
+      await unlink(backup).catch(() => undefined);
+      throw copyErr;
+    }
+    await handle.close();
+    return backup;
+  }
+  try {
+    const info = await lstat(backup);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new UnsafePathError(plan.rel, "the destination became a symlink or a directory");
+    }
+    return backup;
+  } catch (error) {
+    await unlink(backup).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Stage every file first, back up any existing destination before replacing it, and re-validate
+ * every destination before rename. If any file fails safety validation, staging, or rename,
+ * already-committed files are rolled back (restoring backups and removing newly created files),
+ * and all temporary and backup files are cleaned up in `finally`.
+ */
+export async function commitWrites(
+  root: string,
+  items: { plan: PlannedWrite; bytes: Uint8Array }[],
+  protect = false,
+  hooks?: CommitHooks,
+): Promise<string[]> {
+  const staged: StagedWrite[] = [];
+  const committed: { dir: string; plan: PlannedWrite; destination: string; backup: string | null }[] = [];
+  const pendingBackups = new Set<string>();
+  const preservedBackups = new Set<string>();
+  try {
+    for (const { plan, bytes } of items) {
+      staged.push(await stageWrite(root, plan, bytes, protect));
+    }
+    // Re-validate every destination right before replacing any existing file.
+    for (const item of staged) {
+      await assertSafeDestination(root, item.dir, item.plan, protect);
+    }
+    const destinations: string[] = [];
+    for (let index = 0; index < staged.length; index++) {
+      const item = staged[index] as StagedWrite;
+      const destination = await assertSafeDestination(root, item.dir, item.plan, protect);
+      const backup = await backupExistingFile(item.dir, item.plan, destination);
+      if (backup) pendingBackups.add(backup);
+      await rename(item.temporary, destination);
+      item.temporary = "";
+      committed.push({ dir: item.dir, plan: item.plan, destination, backup });
+      destinations.push(destination);
+      if (hooks?.afterCommitItem) await hooks.afterCommitItem(destination, index);
+    }
+    return destinations;
+  } catch (error) {
+    for (let index = committed.length - 1; index >= 0; index--) {
+      const entry = committed[index] as {
+        dir: string;
+        plan: PlannedWrite;
+        destination: string;
+        backup: string | null;
+      };
+      let safeDestination: string;
+      try {
+        // Re-validate ancestor directories and destination before touching disk during rollback.
+        safeDestination = await assertSafeDestination(root, entry.dir, entry.plan, protect);
+      } catch {
+        if (entry.backup) preservedBackups.add(entry.backup);
+        continue;
+      }
+      if (entry.backup) {
+        try {
+          await rename(entry.backup, safeDestination);
+          pendingBackups.delete(entry.backup);
+        } catch {
+          preservedBackups.add(entry.backup);
+        }
+      } else {
+        await unlink(safeDestination).catch(() => undefined);
+      }
+    }
+    throw error;
+  } finally {
+    for (const item of staged) {
+      if (item.temporary) await unlink(item.temporary).catch(() => undefined);
+    }
+    for (const backup of pendingBackups) {
+      if (!preservedBackups.has(backup)) await unlink(backup).catch(() => undefined);
+    }
+  }
+}
+
+/** Write `bytes` where `plan` says, creating missing directories one at a time. */
+export async function commitWrite(root: string, plan: PlannedWrite, bytes: Uint8Array): Promise<string> {
+  const [destination] = await commitWrites(root, [{ plan, bytes }]);
+  return destination as string;
 }
 
 /**

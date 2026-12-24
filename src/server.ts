@@ -25,6 +25,7 @@ import { USER_AGENT, VERSION } from "./version.js";
 import {
   describeQuantities,
   formatMoney,
+  projectCreationKey,
   pullDelivery,
   quantities,
   serverFilename,
@@ -74,8 +75,8 @@ const ID = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 const LOCALE = z.string().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, "a language code like fr or pt-BR");
 const UPDATE_MODE = z.enum(["complete", "additions"]).describe(
   "complete: the uploaded file is the whole file; additions: it holds only new and changed entries and removes none. " +
-    "XLIFF, PO, CSV, TSV, XLSX, XML and JSON lists of records can take additions; key-value JSON, .strings, TXT, SRT, DOCX " +
-    "and ZIP cannot. Never use additions when the upload's supports_additions is false",
+    "XLIFF, PO, CSV/TSV/XLSX (with a key/ID column), XML and JSON lists of records can take additions; unkeyed CSV/TSV/XLSX, " +
+    "key-value JSON, .strings, TXT, SRT, DOCX and ZIP cannot. Never use additions when the upload's supports_additions is false",
 );
 const OFFER = {
   delivery_line_id: ID.describe("From update_offers of sakyti_list_project_files"),
@@ -320,21 +321,34 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_create_project",
-    "Create a text localization project. The same creation_key answers the project its first call created.",
+    "Create a text localization project. Defaults creation_key from the workspace and request so retrying after a dropped response returns the same project instead of creating a duplicate.",
     {
       name: z.string().min(1).max(200),
       source_locale: LOCALE.optional().describe("The language the strings are written in"),
       guidelines: z.string().max(2000).optional().describe("What Sakyti should follow in this project: audience, tone, terms"),
-      creation_key: z.string().min(1).max(128).optional(),
+      creation_key: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe("Defaults to one derived from the workspace and request"),
     },
     ADDITIVE,
     async (args, client) => {
+      const key =
+        args.creation_key ??
+        projectCreationKey({
+          workspace: options.workspace,
+          name: args.name,
+          sourceLocale: args.source_locale ?? null,
+          guidelines: args.guidelines ?? null,
+        });
       const project = await client.createProject({
         name: args.name,
         kind: "text",
         source_locale: args.source_locale ?? null,
         guidelines: args.guidelines ?? null,
-        creation_key: args.creation_key ?? null,
+        creation_key: key,
       });
       return { ...project, portal_url: client.portalProjectUrl(project.id) };
     },
@@ -482,8 +496,9 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_order_status",
-    "An order's state (awaiting_payment, active, completed, cancelled) and its runs. With open_checkout=true, an " +
-      "order still waiting for payment gets a fresh checkout_url (billing key).",
+    "Read an order's current state once (awaiting_payment, active, completed, cancelled) and its runs; poll until a run is " +
+      "succeeded with a delivery_id before calling sakyti_pull_delivery. With open_checkout=true, an order still waiting for " +
+      "payment gets a fresh checkout_url (billing key).",
     { order_id: ID, open_checkout: z.boolean().optional() },
     CHECKOUT,
     async (args, client) => {

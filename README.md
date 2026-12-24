@@ -75,10 +75,14 @@ Sakyti."*
 npx -y @sakyti/cli init --create "My Game" --source-locale en --target fr,de locales/en/ui.json
 npx -y @sakyti/cli push            # upload changed files, start free orders, print paid Checkout links
 npx -y @sakyti/cli status          # files, languages, update offers
+npx -y @sakyti/cli orders <id>     # print current order and run status once (poll until succeeded + delivery ID)
 npx -y @sakyti/cli questions       # Sakyti's optional questions, with each string's key
 npx -y @sakyti/cli answer <id> --option "person"
 npx -y @sakyti/cli pull --out-pattern "locales/{locale}/{filename}"   # locales/fr/ui.json
 ```
+
+`sakyti orders <id>` prints the current status of the order and its runs once (it does not wait). Poll it
+until a run is `succeeded` with a delivery ID before running `sakyti pull`.
 
 `push` sends a changed file as the next version of the same file and orders only the update of
 what changed. The languages of one file are updated in one order, so a paid update has one Checkout link.
@@ -105,23 +109,28 @@ Several commands may run in one repository at once: they take turns changing `.s
 ### Send only new and changed entries
 
 `push --update-mode additions` updates a delivered file from a file that holds only its new and changed
-entries; nothing is removed. Both versions must be in a row or entry format:
+entries; nothing is removed. Both versions must be in a keyed row or entry format — CSV, TSV and XLSX
+require a unique key/ID column:
 
 | Takes additions | Needs the whole file (`--update-mode complete`, the default) |
 | --- | --- |
-| XLIFF, PO, CSV, TSV, XLSX, XML, JSON that is a list of records | key-value JSON, `.strings`, TXT, SRT, DOCX, ZIP |
+| XLIFF, PO, CSV/TSV/XLSX (with a key/ID column), XML, JSON that is a list of records | unkeyed CSV/TSV/XLSX, key-value JSON, `.strings`, TXT, SRT, DOCX, ZIP |
 
-Any other file is refused with `422 additions_unsupported`.
+Any other file is refused pre-flight when `supports_additions` is `false` (or with `422 additions_unsupported`).
 
 ### Audit an existing translation
 
 ```bash
 sakyti verify en.json ja.json --target-locale ja --agent
+sakyti verify records.json --target-locale ja --mechanical-only
 sakyti verify game.po --target-locale de --mechanical-only --json
 sakyti verify ui.csv --source-column English --target-column French --target-locale fr
+sakyti verify ui.xlsx --source-column English --target-column Japanese --target-locale ja
 ```
 
-Use a key that is not limited to selected projects: `read` is enough for `--mechanical-only`, and `--agent` also
+Verify accepts JSON or `.strings` pairs, single-file bilingual JSON record arrays (objects with key,
+source and target fields), PO or XLIFF (single file or pair), CSV or TSV (single bilingual file or pair),
+and single-sheet XLSX (single bilingual file or pair). Use a key that is not limited to selected projects: `read` is enough for `--mechanical-only`, and `--agent` also
 needs `write`. Verify accepts up to 300 strings and 256 KiB of
 files. The report includes counts, up to 20 findings with excerpts from the
 uploaded files, agent coverage and a fix estimate. It creates no order or translated file.

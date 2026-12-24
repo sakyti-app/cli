@@ -70,9 +70,10 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
   `checkout_url` when it is paid. The candidate's `updates` leave out its `unchanged_targets`: languages this
   version changes nothing in, which are not ordered or charged.
   Each entry's `mode` is `complete` when left out, and every entry has the same one. Use
-  `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO, CSV, TSV,
-  XLSX, XML and JSON lists of records can take it; key-value JSON, `.strings`, TXT, SRT, DOCX and ZIP cannot,
-  nor can an upload whose `supports_additions` is false.
+  `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO,
+  CSV/TSV/XLSX (with a key/ID column), XML and JSON lists of records can take it; unkeyed CSV, TSV
+  and XLSX, key-value JSON, `.strings`, TXT, SRT, DOCX and ZIP cannot, nor can an upload whose
+  `supports_additions` is false.
   A language with no offer (still running, never delivered, only sampled, or the file changed again)
   is not ordered: tell the developer why. Never fall back to a full order for a file that already
   has a lineage.
@@ -82,8 +83,9 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
 
 ## 5. Wait
 
-Poll `sakyti_order_status` or `sakyti_run_status` about once a minute and tell the developer the
-phase. A run ends `succeeded` (with a `delivery_id`), `failed` or `cancelled`.
+`sakyti_order_status` / `sakyti_run_status` (and `sakyti orders <id>` in the CLI) read the current status
+once — they do not wait. Poll about once a minute and tell the developer the phase until a run ends
+`succeeded` (with a `delivery_id`), `failed` or `cancelled`, before pulling its delivery.
 
 ## 6. Answer questions from the code
 
@@ -120,8 +122,9 @@ npx -y @sakyti/cli verify game.po --target-locale de --agent
 npx -y @sakyti/cli verify ui.csv --source-column English --target-column French --target-locale fr
 ```
 
-- Files: JSON or `.strings` as a source and a target file; PO, XLIFF, CSV, TSV or XLSX as one
-  bilingual file or as a pair. Tables need `--source-column` and `--target-column`, and a pair of
+- Files: JSON key-value maps or `.strings` as a source and a target file; single-file bilingual JSON
+  record arrays (objects with key, source and target fields); PO, XLIFF, CSV, TSV or single-sheet XLSX
+  as one bilingual file or as a pair. Tables need `--source-column` and `--target-column`, and a pair of
   tables also needs `--key-column`. The limit is 300 strings and 256 KiB per audit.
 - `--mechanical-only` runs the structural checks (placeholders, markup, missing strings).
   `--agent` adds an AI review of meaning, terms and register. The default is `--agent`, or
@@ -147,5 +150,6 @@ unless they ask for it.
 
 The same loop runs from a shell: `npx -y @sakyti/cli init --project <id> <files>`, then
 `npx -y @sakyti/cli push` (it keeps `.sakyti.json` and follows the update rules above),
+`sakyti orders <order_id>` (prints current status once — poll until `succeeded` with a delivery ID),
 `sakyti questions`, `sakyti answer <id> --option <text>`, and `sakyti pull`. `push` exits 3 without ordering
 when the file check left findings open; add `--allow-warnings` only when the developer says to order anyway.

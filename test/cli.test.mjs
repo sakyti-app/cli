@@ -936,3 +936,36 @@ test("pull <delivery_id> populates {source_name} from detail.source_filename", a
     "fr: Start the engine.\nOpen the map.\n",
   );
 });
+
+test("push --update-mode additions fails pre-flight before upload when supports_additions is false", async () => {
+  const project = fake.project();
+  fake.additions.set("map.json", false);
+  const v1 = fake.acceptedUpload(project.id, "map.json", '{"a": "Start"}\n');
+  fake.delivered(v1, "fr");
+  const repo = await scratch({ "map.json": '{"a": "Start", "b": "Quit"}\n' });
+  const initialManifest = {
+    project_id: project.id,
+    target_locales: ["fr"],
+    out_pattern: null,
+    files: { "map.json": { lineage_upload_id: v1.lineage_upload_id, latest_upload_id: v1.id } },
+  };
+  await writeFile(join(repo, ".sakyti.json"), JSON.stringify(initialManifest, null, 2));
+  const uploadsBefore = fake.sent("POST", /\/uploads$/).length;
+
+  const result = await sakyti(repo, ["push", "--update-mode", "additions"]);
+  assert.equal(result.status, 3, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /supports_additions|--update-mode additions/i);
+  assert.equal(fake.sent("POST", /\/uploads$/).length, uploadsBefore);
+  assert.deepEqual(JSON.parse(await readFile(join(repo, ".sakyti.json"), "utf8")), initialManifest);
+});
+
+test("push reports uncertain status instead of refused: no_answer when all /orders replies are lost", async () => {
+  const project = fake.project();
+  const repo = await scratch({ "ui.json": "Start.\n" });
+  assert.equal((await sakyti(repo, ["init", "--project", project.id, "--target", "fr", "ui.json"])).status, 0);
+  fake.failNext = [{ method: "POST", pattern: /\/orders$/, reset: true, times: 5, after: true }];
+  const result = await sakyti(repo, ["push", "ui.json"]);
+  assert.equal(result.status, 3, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /status unknown — run sakyti orders to verify/);
+  assert.doesNotMatch(result.stdout, /refused:\s*no_answer/);
+});

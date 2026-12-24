@@ -2,14 +2,14 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { SakytiUsageError } from "../dist/errors.js";
 import { globMatch } from "../dist/glob.js";
-import { ensureDirInside, protectedReason, relativeSegments, UnsafePathError, writeInside } from "../dist/paths.js";
+import { commitWrites, ensureDirInside, planWrite, protectedReason, relativeSegments, UnsafePathError, writeInside } from "../dist/paths.js";
 import { checkPattern, planUpdates, pullDelivery, pulledName, renderPattern, serverFilename, startKey, uploadKey } from "../dist/workflow.js";
 
 async function sandbox() {
@@ -253,4 +253,169 @@ test("pullDelivery derives {source_name} from detail.source_filename when option
     );
     assert.deepEqual(await readdir(root), []);
   }
+});
+
+test("pullDelivery stages all files before replacing so a concurrent UnsafePathError on file #2 never clobbers file #1", async () => {
+  const { root, outside } = await sandbox();
+  const dir = join(root, "fr");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "a.json"), "existing-a\n");
+  await writeFile(join(dir, "b.json"), "existing-b\n");
+  await writeFile(join(outside, "target.json"), "outside\n");
+
+  const payloadA = new TextEncoder().encode("new-a\n");
+  const payloadB = new TextEncoder().encode("new-b\n");
+  const sha = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  const claimed = new Set();
+
+  const client = {
+    async getDelivery(id) {
+      return {
+        id,
+        status: "delivered",
+        expired: false,
+        target_locale: "fr",
+        version: 2,
+        superseded_by_id: null,
+        source_filename: "bundle.zip",
+        open_questions: 0,
+        has_exceptions: false,
+        quality: { words_total: 2, words_clean: 2 },
+        files: [
+          { name: "a.json", checksum: sha(payloadA) },
+          { name: "b.json", checksum: sha(payloadB) },
+        ],
+      };
+    },
+    async deliveryFile(_id, name) {
+      if (name === "b.json") {
+        // Concurrent symlink swap on file #2 after planWrite already passed!
+        const { unlink } = await import("node:fs/promises");
+        await unlink(join(dir, "b.json"));
+        await symlink(join(outside, "target.json"), join(dir, "b.json"));
+        return payloadB;
+      }
+      return payloadA;
+    },
+    async deliveryReport() {
+      return { strings_total: 2, strings_delivered: 2, checks: [] };
+    },
+  };
+
+  await assert.rejects(
+    pullDelivery(client, "del-race", {
+      root,
+      pattern: "{locale}/{filename}",
+      values: { sourceDir: "", sourceName: "" },
+      protect: true,
+      claimed,
+    }),
+    UnsafePathError,
+  );
+  // File #1 must NOT be clobbered, no temp files left behind, claimed untouched.
+  assert.equal(await readFile(join(dir, "a.json"), "utf8"), "existing-a\n");
+  assert.equal(await readFile(join(outside, "target.json"), "utf8"), "outside\n");
+  assert.deepEqual((await readdir(dir)).sort(), ["a.json", "b.json"]);
+  assert.equal(claimed.size, 0);
+});
+
+test("commitWrites rolls back already-committed files when destination #2 becomes a symlink or directory mid-commit", async () => {
+  for (const kind of ["symlink", "directory"]) {
+    const { root, outside } = await sandbox();
+    const dir = join(root, "fr");
+    await mkdir(dir, { recursive: true });
+    const fileA = join(dir, "a.json");
+    const fileNew = join(dir, "new.json");
+    const fileB = join(dir, "b.json");
+    const outsideTarget = join(outside, "target.json");
+    await writeFile(fileA, "existing-a\n");
+    await writeFile(fileB, "existing-b\n");
+    await writeFile(outsideTarget, "outside\n");
+
+    const planA = await planWrite(root, relativeSegments("fr/a.json"));
+    const planNew = await planWrite(root, relativeSegments("fr/new.json"));
+    const planB = await planWrite(root, relativeSegments("fr/b.json"));
+
+    let injected = false;
+    await assert.rejects(
+      commitWrites(
+        root,
+        [
+          { plan: planA, bytes: new TextEncoder().encode("new-a\n") },
+          { plan: planNew, bytes: new TextEncoder().encode("brand-new\n") },
+          { plan: planB, bytes: new TextEncoder().encode("new-b\n") },
+        ],
+        true,
+        {
+          afterCommitItem: async (_destination, index) => {
+            if (index === 1) {
+              // Both fileA (overwritten) and fileNew (newly created) have already been renamed into place.
+              assert.equal(await readFile(fileA, "utf8"), "new-a\n");
+              assert.equal(await readFile(fileNew, "utf8"), "brand-new\n");
+              await unlink(fileB);
+              if (kind === "symlink") {
+                await symlink(outsideTarget, fileB);
+              } else {
+                await mkdir(fileB);
+              }
+              injected = true;
+            }
+          },
+        },
+      ),
+      UnsafePathError,
+    );
+
+    assert.equal(injected, true, `mid-commit ${kind} swap must have executed`);
+    // File #1 must be rolled back to its original pre-pull bytes, newly created file removed,
+    // outside target untouched, and zero temp or backup files left behind.
+    assert.equal(await readFile(fileA, "utf8"), "existing-a\n", `fileA rolled back after ${kind} swap`);
+    assert.equal(await readFile(outsideTarget, "utf8"), "outside\n", `outside target untouched after ${kind} swap`);
+    assert.deepEqual((await readdir(dir)).sort(), ["a.json", "b.json"], `no new/temp/bak files left after ${kind} swap`);
+  }
+});
+
+test("commitWrites rollback never follows a parent-directory symlink swap outside root and preserves backups", async () => {
+  const { root, outside } = await sandbox();
+  const dir = join(root, "fr");
+  const movedDir = join(root, "fr-moved");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "a.json"), "existing-a\n");
+  await writeFile(join(outside, "a.json"), "outside-a\n");
+  await writeFile(join(outside, "new.json"), "outside-new\n");
+
+  const planA = await planWrite(root, relativeSegments("fr/a.json"));
+  const planNew = await planWrite(root, relativeSegments("fr/new.json"));
+  const planB = await planWrite(root, relativeSegments("fr/b.json"));
+
+  await assert.rejects(
+    commitWrites(
+      root,
+      [
+        { plan: planA, bytes: new TextEncoder().encode("new-a\n") },
+        { plan: planNew, bytes: new TextEncoder().encode("brand-new\n") },
+        { plan: planB, bytes: new TextEncoder().encode("new-b\n") },
+      ],
+      true,
+      {
+        afterCommitItem: async (_destination, index) => {
+          if (index === 1) {
+            const { rename: fsRename } = await import("node:fs/promises");
+            await fsRename(dir, movedDir);
+            await symlink(outside, dir);
+          }
+        },
+      },
+    ),
+    UnsafePathError,
+  );
+
+  // Rollback MUST NOT unlink outside/new.json or overwrite outside/a.json!
+  assert.equal(await readFile(join(outside, "new.json"), "utf8"), "outside-new\n");
+  assert.equal(await readFile(join(outside, "a.json"), "utf8"), "outside-a\n");
+  // And the backup of original a.json inside movedDir must be preserved (not deleted by finally).
+  const movedEntries = await readdir(movedDir);
+  const bak = movedEntries.find((name) => name.endsWith(".bak"));
+  assert.ok(bak, `expected preserved backup in ${movedEntries.join(", ")}`);
+  assert.equal(await readFile(join(movedDir, bak), "utf8"), "existing-a\n");
 });

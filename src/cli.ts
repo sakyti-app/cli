@@ -55,12 +55,13 @@ Commands:
   verify <source> [target] --target-locale ja [--source-locale en]
         --agent | --mechanical-only (default in CI)  --fail-on certain|any|none
         --key-column NAME --source-column NAME --target-column NAME
+        Accepts file pairs, bilingual PO/XLIFF/CSV/TSV, single-sheet XLSX, or bilingual JSON record arrays
   push [files...]             Upload changed files and order their localization
         --target <fr,de>  --mode update|full  --update-mode complete|additions
         --sample  --rights-attested  --wait-seconds <n>
         --allow-warnings            Order even when the file check left findings open
   status                      The project's files, languages and update offers
-  orders <order_id...>        Orders and their runs  [--checkout]
+  orders <order_id...>        Print current order/run status once (poll until succeeded + delivery ID before pull)  [--checkout]
   questions                   Sakyti's questions  [--status open|resolved|all] [--limit <n>]
   answer <question_id>        Answer a question  --option <text> [--note <text>] | --note <text>
   pull [delivery_id...]       Download delivered files  [--out <dir>] [--out-pattern <pattern>]
@@ -70,8 +71,9 @@ Options: --json (machine-readable output), --help, --version
 Environment: SAKYTI_API_KEY, SAKYTI_BASE_URL (default https://app.sakyti.com)
 Patterns: {locale}, {filename} (the delivered file's name), {source_dir}, {source_name}
   With {locale} in a folder a file keeps its source name (locales/ja/ui.json), else ui.ja.json.
---update-mode additions: the file holds only new and changed entries. XLIFF, PO, CSV, TSV, XLSX,
-  XML and JSON lists of records take it; key-value JSON, .strings, TXT, SRT, DOCX and ZIP do not.
+--update-mode additions: the file holds only new and changed entries. XLIFF, PO, CSV/TSV/XLSX
+  (with a key/ID column), XML and JSON lists of records take it; unkeyed CSV/TSV/XLSX, key-value
+  JSON, .strings, TXT, SRT, DOCX and ZIP do not.
 `;
 
 const DEFAULT_PULL_PATTERN = "sakyti/{locale}/{source_dir}/{filename}";
@@ -428,6 +430,9 @@ function localeLine(result: LocaleResult): string {
       `but ${result.error.status} ${result.error.code} stopped Checkout; it waits for payment. ` +
       `Open Checkout again with \`sakyti orders ${orderId} --checkout\`, or pay in the portal.`
     );
+  }
+  if (result.error?.code === "no_answer") {
+    return `  ${label}: ${result.action} status unknown — run sakyti orders to verify (${result.error.hint})`;
   }
   if (result.error) return `  ${label}: ${result.action} refused: ${result.error.code}: ${result.error.hint}`;
   const order = result.order;

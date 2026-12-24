@@ -453,3 +453,24 @@ test("open findings reach the developer: the upload says so and the refused orde
     await mcp.close();
   }
 });
+
+test("sakyti_create_project sends a deterministic creation_key so retrying after a dropped response creates one project", async () => {
+  const workspace = await scratch({ "ui.json": "Start.\n" });
+  const before = fake.projects.size;
+  const mcp = await connect(workspace);
+  try {
+    fake.failNext = [{ method: "POST", pattern: /\/projects$/, status: 503, times: 4, after: true }];
+    const first = await mcp.call("sakyti_create_project", { name: "MCP Idempotent Game", source_locale: "en" });
+    assert.equal(first.isError, true);
+
+    const retry = await mcp.call("sakyti_create_project", { name: "MCP Idempotent Game", source_locale: "en" });
+    assert.equal(retry.isError, false, JSON.stringify(retry.body));
+    assert.equal(fake.projects.size, before + 1);
+    const keys = fake.sent("POST", /\/projects$/).map((r) => r.json.creation_key);
+    assert.ok(keys.length >= 2);
+    assert.ok(keys.every((k) => typeof k === "string" && k.length >= 8));
+    assert.equal(new Set(keys).size, 1);
+  } finally {
+    await mcp.close();
+  }
+});

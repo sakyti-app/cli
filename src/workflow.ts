@@ -24,7 +24,7 @@ import { createHash } from "node:crypto";
 import type { SakytiClient } from "./client.js";
 import { hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import type { FileMapping } from "./manifest.js";
-import { commitWrite, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
+import { commitWrites, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
 import {
   TERMINAL_RUN_STATES,
   type Choice,
@@ -75,6 +75,17 @@ export function uploadKey(request: {
   rightsAttested: boolean;
 }): string {
   return `up_${sha256Hex(canonical(request)).slice(0, 40)}`;
+}
+
+/** A stable `creation_key`: retrying project creation with the same workspace and parameters
+ * returns the same project instead of creating a duplicate. */
+export function projectCreationKey(request: {
+  workspace: string;
+  name: string;
+  sourceLocale: string | null;
+  guidelines: string | null;
+}): string {
+  return `mcp_${sha256Hex(canonical(request)).slice(0, 40)}`;
 }
 
 /** A stable `start_key`: the same order request on the same upload always sends the same key,
@@ -405,8 +416,13 @@ async function order(
     result.order = await ctx.client.startOrder(uploadId, { ...inputs, start });
   } catch (error) {
     if (error instanceof SakytiTransportError) {
-      // Recorded like a refusal, so what was already ordered for other languages is still reported.
-      result.error = { status: 0, code: "no_answer", hint: `${error.message}. ${error.hint}`, params: {} };
+      // Recorded so what was already ordered for other languages is still reported, without claiming refusal.
+      result.error = {
+        status: 0,
+        code: "no_answer",
+        hint: `${error.message}. Status unknown — run sakyti orders to verify before retrying.`,
+        params: {},
+      };
       return results;
     }
     if (!(error instanceof SakytiApiError)) throw error;
@@ -455,6 +471,13 @@ export async function pushFile(
     }
     if (before.checking.some((u) => u.lineage_upload_id === lineage)) {
       return refused(path, "busy", `${path}: a newer version of this file is still being checked; push again when the check ends.`);
+    }
+    if (options.mode === "update" && options.updateMode === "additions" && source.current.supports_additions === false) {
+      return refused(
+        path,
+        "additions_unsupported",
+        `${path}: the current version does not support --update-mode additions (supports_additions is false; CSV, TSV and XLSX require a key/ID column, and key-value JSON, .strings, TXT, SRT, DOCX and ZIP require the whole file). Push the full file with --update-mode complete instead.`,
+      );
     }
     supersedes = source.latest_upload_id;
     if (source.current.content_checksum === `sha256:${digest}`) unchanged = source.current;
@@ -757,9 +780,13 @@ export async function pullDelivery(client: SakytiClient, deliveryId: string, opt
     }
     downloaded.push({ target, bytes });
   }
+  await commitWrites(
+    options.root,
+    downloaded.map(({ target, bytes }) => ({ plan: target.plan, bytes })),
+    options.protect,
+  );
   const written: string[] = [];
-  for (const { target, bytes } of downloaded) {
-    await commitWrite(options.root, target.plan, bytes);
+  for (const { target } of downloaded) {
     written.push(target.plan.rel);
     options.claimed?.add(target.plan.rel);
   }
