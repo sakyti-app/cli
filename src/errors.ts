@@ -120,24 +120,6 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   no_scope: () => "This file must be checked again before it can be ordered. Upload it again.",
   role_forbidden: () => "Your role, or this key's limit to selected projects, does not allow this. Use a key for all projects, or ask a workspace owner.",
   conflict: () => "Another request changed the same thing at the same time. Retry.",
-  payload_too_large: () => "Verify accepts at most 256 KiB of files per audit. Send a smaller file.",
-  request_timeout: () => "The upload took too long to arrive. Retry.",
-  rate_limited_burst: (params) =>
-    `Too many checks in a short time. Retry${params.retry_after_seconds !== undefined ? ` in ${params.retry_after_seconds} seconds` : " later"}.`,
-  audit_limit_reached: () => "The workspace used its AI review quota. Use --mechanical-only, or retry when the quota renews.",
-  verify_network_quota: () => "Your network used its AI reviews for today. Use --mechanical-only, or retry tomorrow.",
-  verify_daily_ceiling: () => "Sakyti's AI reviews are used up for today. Use --mechanical-only, or retry tomorrow.",
-  verify_email_required: () => "Verify the workspace's email address in the portal before asking for an AI review.",
-  unsupported_format: () => "This file format is not supported here.",
-  invalid_file: () => "The file could not be read as its format. Check that it is valid.",
-  target_required: () => "This format needs a target file beside the source file.",
-  columns_required: () => "Name the table's columns with --source-column and --target-column.",
-  invalid_columns: () => "The named columns cannot be used with this table. Check --source-column, --target-column and --key-column.",
-  duplicate_id: () => "The file uses one string key more than once. Make the keys unique.",
-  too_many_strings: () => "Verify accepts at most 300 strings per audit. Split the file.",
-  string_too_long: () => "One string is too long for Verify. Shorten or remove it.",
-  invalid_locale: () => "A language code is not supported.",
-  empty_source: () => "The source file holds no text to check.",
 };
 
 /** A refusal that names a committed order (`order_id`): what exists, and how to resume it. */

@@ -118,30 +118,6 @@ require a unique key/ID column:
 
 Any other file is refused pre-flight when `supports_additions` is `false` (or with `422 additions_unsupported`).
 
-### Audit an existing translation
-
-```bash
-sakyti verify en.json ja.json --target-locale ja --agent
-sakyti verify records.json --target-locale ja --mechanical-only
-sakyti verify game.po --target-locale de --mechanical-only --json
-sakyti verify ui.csv --source-column English --target-column French --target-locale fr
-sakyti verify ui.xlsx --source-column English --target-column Japanese --target-locale ja
-```
-
-Verify accepts JSON or `.strings` pairs, single-file bilingual JSON record arrays (objects with key,
-source and target fields), PO or XLIFF (single file or pair), CSV or TSV (single bilingual file or pair),
-and single-sheet XLSX (single bilingual file or pair). Use a key that is not limited to selected projects: `read` is enough for `--mechanical-only`, and `--agent` also
-needs `write`. Verify accepts up to 300 strings and 256 KiB of
-files. The report includes counts, up to 20 findings with excerpts from the
-uploaded files, agent coverage and a fix estimate. It creates no order or translated file.
-
-Outside CI the default includes an agent review. CI runs structural checks unless you pass
-`--agent`. Repeating the same files, languages, columns and mode in your workspace reuses the
-report for 30 days. The default `--fail-on certain` exits 1 for confirmed structural defects.
-Use `--fail-on any` to include agent findings or `--fail-on none` to report without gating.
-A clean run exits 0. Invalid arguments exit 2. Exhausted agent quota or a pending audit at
-`--wait-seconds` exits 3 and prints the available report.
-
 ## 4. CI: GitHub Actions
 
 ```yaml

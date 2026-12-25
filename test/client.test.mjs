@@ -179,13 +179,13 @@ test("refusals keep status, code, params and field, with a hint", async () => {
   }
 });
 
-/** Refusals of `/api/v1` an order, an update, an upload or an audit can meet, by status. */
+/** Refusals of `/api/v1` an order, an update or an upload can meet, by status. */
 const REFUSALS = {
   409: ["source_is_glossary", "unpriced", "open_findings", "upload_not_ready", "upload_superseded", "update_active", "already_delivered",
     "selection_changed", "draft_incomplete", "order_changed", "currency_locked", "head_office_country_required", "project_staged",
     "recheck", "targets_required", "no_scope", "conflict", "checksum_mismatch", "creation_key_conflict"],
   422: ["additions_unsupported", "source_locale_required", "target_equals_source", "invalid_targets", "unsupported_locale", "duplicate_upload",
-    "no_pages_selected", "columns_required", "duplicate_id", "too_many_strings"],
+    "no_pages_selected"],
   503: ["unavailable", "overloaded", "artifact_unavailable", "stripe_unavailable"],
 };
 

@@ -421,24 +421,3 @@ export interface DeliveryReport {
   glossary_conflicts: number;
   checks: { code: string; ok: boolean; done: number | null; total: number | null }[];
 }
-
-/** Audit data only. Excerpts are the caller's own rows. */
-export interface VerifyReport {
-  schema: "verify_report.v1";
-  report_checksum: string;
-  audit_id: string;
-  status: "queued" | "complete";
-  coverage: { entries_total: number; agent_entries_read: number; agent_stop: string | null };
-  counts: { certain: Record<string, number>; judged: Record<string, number> };
-  flagged_entries: number;
-  top: Array<{ rank: number; key: string; kind: string; source: string; target: string }>;
-  fix_offer: {
-    strings: number;
-    unit: "source_word" | "source_character";
-    /** The words or characters of the fix, and how many of them the free allowance covers. */
-    source_quantity: number;
-    free_quantity: number;
-    price_minor: number;
-    currency: string;
-  };
-}

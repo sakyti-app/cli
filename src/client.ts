@@ -37,7 +37,6 @@ import type {
   Upload,
   UploadKind,
   Whoami,
-  VerifyReport,
 } from "./types.js";
 
 const TRANSIENT = new Set([429, 502, 503, 504]);
@@ -162,19 +161,6 @@ export class SakytiClient {
       path: `${API}/projects/${checkId(projectId, "project_id")}/uploads`,
       retry: true,
     });
-  }
-
-  /** The server serializes and replays the content digest in the authenticated workspace. */
-  verify(form: () => FormData, key: string): Promise<VerifyReport> {
-    if (!ATTEMPT_KEY.test(key)) throw new SakytiUsageError("Invalid verification key.");
-    return this.json({
-      method: "POST", path: `${API}/verify`, form, retry: true, slow: true,
-      headers: { "Idempotency-Key": key },
-    });
-  }
-
-  verifyStatus(id: string): Promise<VerifyReport> {
-    return this.json({ method: "GET", path: `${API}/verify/${checkId(id, "audit_id")}`, retry: true });
   }
 
   // --- uploads ----------------------------------------------------------------------------
@@ -380,9 +366,7 @@ export class SakytiClient {
         }
         throw new SakytiTransportError(call.method, call.path, transportReason(error));
       }
-      // Workspace and service quota refusals cannot clear during a short retry loop.
-      const quota = call.path === `${API}/verify` && response.status === 429 && !response.headers.has("retry-after");
-      if (!quota && TRANSIENT.has(response.status) && attempt < attempts) {
+      if (TRANSIENT.has(response.status) && attempt < attempts) {
         await this.sleep(this.delay(attempt, response));
         continue;
       }

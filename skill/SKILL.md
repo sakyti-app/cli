@@ -1,6 +1,6 @@
 ---
 name: sakyti-localize
-description: Localize this repository's UI string files with Sakyti - upload them, quote and start the order, answer Sakyti's questions from the code, pull the translated files back, and audit existing translations. Use when the developer asks to localize, translate, update or check translations with Sakyti.
+description: Localize this repository's UI string files with Sakyti - upload them, quote and start the order, answer Sakyti's questions from the code, and pull the translated files back. Use when the developer asks to localize, translate or update translations with Sakyti.
 ---
 
 # Localize with Sakyti
@@ -110,41 +110,6 @@ a folder the file keeps its source name (`ja/ui.json`); without it the name carr
 (`ui.ja.json`). Then run
 the repository's own build, lint and tests. Report the written files, the quality summary, the
 questions you answered (with your citations) and the ones waiting for the developer.
-
-## Audit an existing translation
-
-`sakyti verify` checks a translation that already exists. It creates no order and writes no file. It
-is a CLI command, not an MCP tool:
-
-```bash
-npx -y @sakyti/cli verify en.json ja.json --target-locale ja --mechanical-only
-npx -y @sakyti/cli verify game.po --target-locale de --agent
-npx -y @sakyti/cli verify ui.csv --source-column English --target-column French --target-locale fr
-```
-
-- Files: JSON key-value maps or `.strings` as a source and a target file; single-file bilingual JSON
-  record arrays (objects with key, source and target fields); PO, XLIFF, CSV, TSV or single-sheet XLSX
-  as one bilingual file or as a pair. Tables need `--source-column` and `--target-column`, and a pair of
-  tables also needs `--key-column`. The limit is 300 strings and 256 KiB per audit.
-- `--mechanical-only` runs the structural checks (placeholders, markup, missing strings).
-  `--agent` adds an AI review of meaning, terms and register. The default is `--agent`, or
-  `--mechanical-only` when `CI` is set.
-- AI reviews are limited: until a card has been authorized for one of the workspace's orders, a workspace has
-  5 in any 30 days. Daily limits also apply, with or without a card. Repeating the same audit returns its
-  stored report and uses none. Structural checks do not use this quota: when it is used up, run
-  `--mechanical-only`.
-- Exit status: 0 clean, 1 defects found, 2 invalid arguments, 3 quota used up or review still
-  running. `--fail-on certain|any|none` chooses which findings exit 1; `--json` prints the report.
-- The key must not be limited to selected projects. `--mechanical-only` needs `read`; `--agent` also needs `write`.
-
-Without the CLI, send the same audit as `POST https://app.sakyti.com/api/v1/verify` with
-`Authorization: Bearer $SAKYTI_API_KEY` and multipart fields `source` (file), `target` (file,
-optional), `target_locale`, and optionally `source_locale`, `source_column`, `target_column`,
-`key_column` and `agent` (`true` or `false`). While the report's `status` is `queued`, read
-`GET /api/v1/verify/{audit_id}` until it is `complete`.
-
-Report the counts and the listed findings to the developer. Do not edit the translation yourself
-unless they ask for it.
 
 ## Without MCP
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10 (2026-12-25)
+
+- Remove the deprecated `sakyti verify` command and its endpoint references; `@sakyti/cli` focuses strictly on the full localization pipeline (`init`, `push`, `quote`, `orders`, `status`, `questions`, `answer`, `pull`, `whoami`, `mcp`).
+- Align `SKILL.md`, `README.md`, and error handling with the current Control Plane v2 API.
+
 ## 0.1.6 (2026-12-24)
 
 - Batch multi-language file updates in `sakyti push` into one quote, one order, and one Stripe Checkout payment (single `$0.50` minimum, 100% first + 50% additional languages upfront).
