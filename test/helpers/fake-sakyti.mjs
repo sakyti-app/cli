@@ -38,6 +38,7 @@ export class FakeSakyti {
     this.openFindings = new Map(); // filename -> findings its check leaves open
     this.additions = new Map(); // filename -> supports_additions, absent when not set
     this.paidLocales = new Set(); // target locales a full order or update of costs money
+    this.country = "US"; // null until the workspace supplies its billing country
     // [{method, pattern, status, times, body?, raw?, headers?, reset?, after?}]: `after` applies
     // the request first and then answers the failure (a lost answer); `reset` drops the socket;
     // `cut` drops it in the middle of a 200 answer's body.
@@ -276,7 +277,7 @@ export class FakeSakyti {
 
   /** The offer plan: an update, a choice when some locale is paid, else the whole file free. */
   planOf(upload, choice) {
-    const base = { project_id: upload.project_id, upload_id: upload.id, revision: 0, country: "US", allowance: { snapshot: "s", text: { limit: 3000, held: 0, used: 0, remaining: 3000 }, pages: { kind: "finite", policy: "verified", limit: 3, held: 0, used: 0, remaining: 3 } } };
+    const base = { project_id: upload.project_id, upload_id: upload.id, revision: 0, country: this.country, allowance: { snapshot: "s", text: { limit: 3000, held: 0, used: 0, remaining: 3000 }, pages: { kind: "finite", policy: "verified", limit: 3, held: 0, used: 0, remaining: 3 } } };
     const asked = this.updatesOf(choice);
     if (asked.length) {
       // Quoted and ordered without the languages this version changes nothing in.
@@ -629,9 +630,10 @@ export class FakeSakyti {
       if (body.option == null && !(body.note ?? "").trim()) return err(422, "other_note_required", {}, "note");
       q.status = "answered";
       q.answered_option = body.option ?? null;
-      q.answer_note = body.note ?? null;
+      q.answer_note = body.note?.trim() ? body.note : null;
       q.can_answer = false;
-      return [200, { question_id: q.id, status: "answered", rework_run_id: q.delivery_id ? randomUUID() : null }];
+      const changed = q.answered_option !== q.default_option || q.answer_note !== null;
+      return [200, { question_id: q.id, status: "answered", rework_run_id: q.delivery_id && changed ? randomUUID() : null }];
     }
     if ((m = path.match(/^\/api\/v1\/deliveries\/([^/]+)$/)) && method === "GET") {
       const d = this.deliveries.get(m[1]);

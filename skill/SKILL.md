@@ -24,9 +24,9 @@ path to its uploaded file. If it is unclear which files are sources, ask the dev
 
 ## 2. Check the key and the project
 
-Call `sakyti_whoami`. Uploading and ordering need the `write` scope; paid orders need `billing`. A paid order
-also needs the workspace's billing country: when it is refused with `409 invalid_country`, ask the developer to
-save the country on the portal's Usage & team page, then quote again.
+Use `sakyti_whoami` when the workspace or permissions are unclear. Uploads and orders need `write`.
+Paid orders also need `billing` and the workspace's billing country. If a paid quote has no
+`plan.country`, ask the developer to save it on the portal's Usage & team page before ordering.
 
 API keys expire 30 days after creation unless the developer picks another expiry (90 days, 365 days
 or never) when creating the key in the portal; `key.expires_at` in the answer is this key's end date,
@@ -34,13 +34,16 @@ or null when it never expires. An expired key is refused with `401 invalid_api_k
 to create a new key at https://app.sakyti.com and to set it in `SAKYTI_API_KEY`. Never ask them to
 paste a key into the chat.
 
-Use the project in `.sakyti.json`, or `sakyti_list_projects`, or ask the developer for a project name
-and source language and call `sakyti_create_project`.
+Reuse the developer's `project_id` or the one in `.sakyti.json`. If the ID is unknown, find it with
+`sakyti_list_projects`. An empty list means this key sees no active projects. For a requested new
+project, use `sakyti_create_project` with workspace-wide write access and pass its `id` straight to
+`sakyti_upload_file` as `project_id`. Retry a lost response with the same project inputs.
 
 ## 3. Upload
 
-For each source file, call `sakyti_upload_file` with its path. It waits for Sakyti's file check and
-returns `accepted` or `rejected` (tell the developer the `rejection_code`).
+Reuse a known accepted upload for an unchanged file. For a new or changed file, call
+`sakyti_upload_file` with its path. On `timed_out`, retry the same file and inputs with a positive
+`wait_seconds`. On rejection, report `upload.rejection_code`. Only quote an accepted source.
 
 - When `open_finding_count` is above 0, show the developer the findings and `portal_url`. Sakyti refuses an
   order (`open_findings`) until they resolve them in the portal; never order around it on your own.
@@ -48,8 +51,7 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
   They are not files to translate: never quote or order them. The project's active ones are attached to every
   order when `glossary_upload_ids` and `reference_upload_ids` are left out.
 
-- A file already in `.sakyti.json` with a `latest_upload_id` is a new version: pass
-  `supersedes_upload_id` = that id.
+- For a changed source, pass its `latest_upload_id` from `.sakyti.json` as `supersedes_upload_id`.
 - After an upload is accepted, record it in `.sakyti.json` under its repository path:
   `{"lineage_upload_id": <its lineage_upload_id>, "latest_upload_id": <its id>}`. Two files with the
   same name in different folders are two entries. Never put the API key or a URL in this file.
@@ -58,8 +60,9 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
 
 - A new file: `sakyti_quote` with `target_locales` (and `sample: true` only when the developer asked
   for a free sample). It returns the server's plan and the one `candidate` it would start, with that
-  candidate's `mode`, `quote_id` and price. Call `sakyti_localize` with exactly that `mode` and
-  `quote_id`. A quote that returns no candidate names the reason in `next_step` (for example an
+  candidate's `mode`, `quote_id` and price. Call `sakyti_localize` once with the same upload, languages,
+  attachment choices and the candidate's `mode` and `quote_id`. A `whole_free` file uses `mode: "sample"`
+  for the entire file. A quote that returns no candidate names the reason in `next_step` (for example an
   unpaid order the developer must cancel in the portal first): tell the developer, never work
   around it. `quote_changed` means quote again.
 - A new version of a delivered file: only after it is accepted, call `sakyti_list_project_files` and
@@ -79,36 +82,41 @@ returns `accepted` or `rejected` (tell the developer the `rejection_code`).
   has a lineage.
 - Free orders and samples start at once. A paid order returns `checkout_url`: show it to the
   developer so they confirm the card hold in their browser. Never open it, pay it, or paste it into
-  commits, pull requests, issues or logs.
+  commits, pull requests, issues or logs. Normal status reads return a null URL. Reuse a link you already have.
+  If Checkout failed with `error.params.order_id`, request a link with `sakyti_order_status` and
+  `open_checkout: true` for that order.
 
 ## 5. Wait
 
-`sakyti_order_status` / `sakyti_run_status` (and `sakyti orders <id>` in the CLI) read the current status
-once — they do not wait. Poll about once a minute and tell the developer the phase until a run ends
-`succeeded` (with a `delivery_id`), `failed` or `cancelled`, before pulling its delivery.
+Read the order's `runs` first. For pending runs, poll about once a minute and report the phase.
+Use `sakyti_order_status` (CLI `sakyti orders <id>`) for all runs together or `sakyti_run_status`
+for one run's progress or failure details. Stop polling a run on `succeeded`, `failed` or `cancelled`.
+Pull only a succeeded run with a `delivery_id`. If you already have that ID, skip the status lookup.
 
 ## 6. Answer questions from the code
 
-Call `sakyti_get_clarifications`. Questions are optional: an unanswered one keeps its default.
+Use `sakyti_get_clarifications` for the project or a known `question_id`. Unanswered questions keep
+their default. Answer only when `can_answer` is true.
 For each question, search the repository for every row's `client_key` and the code that uses it:
 which UI element shows the string, what each placeholder holds, length limits, plural or gender of
 a variable.
 
-- If the code settles it, answer with `sakyti_answer_clarification`: the option, and at most one or
-  two plain sentences in `note` for Sakyti. No file paths or stack traces in the note; keep
-  your `file:line` citations for your summary to the developer.
+- If the code settles it, pass the exact option to `sakyti_answer_clarification`. Use a short `note`
+  when no option fits or extra context matters. Even a note on the default can trigger follow-up
+  work. Keep file paths and citations in your summary to the developer.
 - If it is a creative or product choice (tone, naming, brand voice, what the product should say),
   show the developer the question, the options and `recommended_option`, and wait for their answer.
-- A `409` (`revision_in_progress`, `delivery_changed`, `already_answered`) means read the question
-  again later; do not retry blindly.
+- Check `sakyti_run_status` only for a non-null `rework_run_id`. If the answer response is lost,
+  check that `question_id` before resubmitting. On a conflict, follow `next_step`.
 
 ## 7. Pull and check
 
-Call `sakyti_pull_delivery` with the run's `delivery_id`, the repository's locale folder as
+Pulling overwrites matching files. Keep the output separate from sources. Call
+`sakyti_pull_delivery` with the run's `delivery_id`, the repository's locale folder as
 `out_dir`, and a `path_pattern` such as `{locale}/{filename}` matching the project's layout. With `{locale}` in
 a folder the file keeps its source name (`ja/ui.json`); without it the name carries the language
-(`ui.ja.json`). Then run
-the repository's own build, lint and tests. Report the written files, the quality summary, the
+(`ui.ja.json`). A null `report` still leaves the files in place. Run the repository's own build,
+lint and tests. Report the written files, the available quality summary, the
 questions you answered (with your citations) and the ones waiting for the developer.
 
 ## Without MCP

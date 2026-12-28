@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 (2026-12-28)
+
+- Clarify inputs, defaults and next steps for all 12 MCP tools. Agents can reuse project and delivery IDs, check several runs together and avoid reopening checkout.
+- Correct the paid-order permission check to require both `write` and `billing`. Flag a missing billing country before a paid order.
+- Reject conflicting sample requests and empty clarification answers locally. Explain when an answer starts follow-up work and how to check a lost response.
+- Check output paths before looking up a run and explain when pulling a delivery overwrites files.
+
 ## 0.1.10 (2026-12-25)
 
 - Remove the deprecated `sakyti verify` command and its endpoint references; `@sakyti/cli` focuses strictly on the full localization pipeline (`init`, `push`, `quote`, `orders`, `status`, `questions`, `answer`, `pull`, `whoami`, `mcp`).
