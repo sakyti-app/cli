@@ -216,7 +216,7 @@ export class FakeSakyti {
       });
     }
     return {
-      target_locales: [...new Set([...this.series.keys()].map((k) => k.split("|")[1]))],
+      target_locales: [...new Set(sources.flatMap((s) => s.languages.map((l) => l.target_locale)))],
       sources,
       update_offers: [...offers, ...this.extraOffers],
       checking: uploads.filter((u) => u.status === "received" || u.status === "checking").map((u) => this.view(u)),
@@ -613,7 +613,9 @@ export class FakeSakyti {
       const status = query.get("status") ?? "open";
       const wanted = status === "open" ? ["waiting"] : status === "resolved" ? ["answered", "defaulted"] : ["waiting", "answered", "defaulted"];
       const projectId = query.get("project_id");
-      const rows = [...this.questions.values()].filter((q) => wanted.includes(q.status) && (!projectId || q.project_id === projectId));
+      const rows = [...this.questions.values()]
+        .filter((q) => wanted.includes(q.status) && (!projectId || q.project_id === projectId))
+        .slice(0, Number(query.get("limit") ?? 100));
       return [200, rows.map(({ rows: _r, answer_note: _n, answered_by_me: _a, delivery_id: _d, rework: _w, can_answer: _c, ...summary }) => summary)];
     }
     if ((m = path.match(/^\/api\/v1\/clarifications\/([^/]+)$/)) && method === "GET") {

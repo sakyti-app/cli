@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13 (2026-12-29)
+
+- Explain what empty `sources` and `update_offers` mean in `sakyti_list_project_files`. A delivered file can have no updates available.
+- Show how to fetch one clarification by `question_id` in a single request. Listing questions takes one request plus one detail request per result.
+- Give `sakyti_create_project` and `sakyti_localize` specific recovery steps when a response is lost. Agents can check a known order ID or retry the original request with the same inputs and key.
+
 ## 0.1.12 (2026-12-29)
 
 - Move update batching guidance to `sakyti_quote`. Agents can use one file listing to group matching languages into one quote per upload.

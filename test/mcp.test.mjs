@@ -84,8 +84,10 @@ test("tools/list explains project and question lookup before the first API call"
     const questions = tools.find((t) => t.name === "sakyti_get_clarifications");
     assert.deepEqual(files.inputSchema.required, ["project_id"]);
     assert.match(files.inputSchema.properties.project_id.description, /sakyti_list_projects/);
+    assert.match(files.description, /unpaginated|without pagination/i);
     assert.match(files.description, /lineage_upload_id.*latest_upload_id/);
-    assert.match(files.description, /update_offers.*sakyti_quote/);
+    assert.match(files.description, /sources=\[\].*accepted/i);
+    assert.match(files.description, /update_offers=\[\].*no updates/i);
     assert.match(files.description, /sakyti_order_status/);
     assert.doesNotMatch(files.description, /delivery_line_id|base_run_id/);
 
@@ -104,6 +106,9 @@ test("tools/list explains project and question lookup before the first API call"
     assert.deepEqual([status.default, limit.default], ["open", 20]);
     assert.deepEqual([limit.type, limit.minimum, limit.maximum], ["integer", 1, 100]);
     assert.ok(limit.description.trim());
+    assert.match(questions.description, /question_id alone.*one request/i);
+    assert.match(questions.description, /project_id.*status.*limit/);
+    assert.match(questions.description, /one (detail )?request per (question|result)/i);
     assert.match(questions.description, /sakyti_answer_clarification/);
   } finally {
     await mcp.close();
@@ -596,6 +601,18 @@ test("uploads stay inside the workspace and away from secrets", async () => {
   }
 });
 
+test("an empty project returns empty source and offer lists in one request", async (t) => {
+  fake.delivered(fake.acceptedUpload(fake.project().id, "other.json", "Play.\n"), "fr");
+  const project = fake.project();
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+  assert.deepEqual(body, {
+    target_locales: [], sources: [], update_offers: [], checking: [], refused: [], glossaries: [], references: [],
+  });
+  assert.deepEqual(fake.requests.map((r) => r.path), [`/api/v1/projects/${project.id}/files`]);
+});
+
 test("a known project needs one read and can have a delivery with no update offer", async () => {
   const project = fake.project();
   const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
@@ -631,6 +648,24 @@ test("clarification lists use the advertised defaults and forward explicit filte
   } finally {
     await mcp.close();
   }
+});
+
+test("a clarification limit bounds detail requests to the requested project and status", async (t) => {
+  const project = fake.project();
+  fake.question(fake.project().id);
+  fake.question(project.id, { status: "answered", can_answer: false });
+  const waiting = Array.from({ length: 3 }, () => fake.question(project.id));
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_get_clarifications", { project_id: project.id, status: "open", limit: 2 });
+  const ids = body.questions.map((q) => q.id);
+  assert.equal(ids.length, 2);
+  assert.equal(new Set(ids).size, 2);
+  assert.ok(ids.every((id) => waiting.some((q) => q.id === id)));
+  assert.deepEqual(fake.requests.map((r) => r.path), [
+    "/api/v1/clarifications",
+    ...ids.map((id) => `/api/v1/clarifications/${id}`),
+  ]);
 });
 
 test("question_id skips the list even when valid list filters would exclude the question", async () => {
@@ -874,9 +909,11 @@ test("sakyti_create_project sends a deterministic creation_key so retrying after
   const before = fake.projects.size;
   const mcp = await connect(workspace);
   try {
-    fake.failNext = [{ method: "POST", pattern: /\/projects$/, status: 503, times: 4, after: true }];
+    fake.failNext = [{ method: "POST", pattern: /\/projects$/, cut: true, times: 4, after: true }];
     const first = await mcp.call("sakyti_create_project", { name: "MCP Idempotent Game", source_locale: "en" });
-    assert.equal(first.isError, true);
+    assert.deepEqual([first.isError, first.body.error.code], [true, "no_answer"]);
+    assert.match(first.body.hint, /sakyti_create_project.*same workspace.*same arguments/);
+    assert.match(first.body.hint, /creation_key.*omitted/);
 
     const retry = await mcp.call("sakyti_create_project", { name: "MCP Idempotent Game", source_locale: "en" });
     assert.equal(retry.isError, false, JSON.stringify(retry.body));
@@ -885,7 +922,31 @@ test("sakyti_create_project sends a deterministic creation_key so retrying after
     assert.ok(keys.length >= 2);
     assert.ok(keys.every((k) => typeof k === "string" && k.length >= 8));
     assert.equal(new Set(keys).size, 1);
+    assert.equal(fake.requests.length, keys.length);
   } finally {
     await mcp.close();
   }
+});
+
+test("a lost order response directs an unchanged retry that recovers one order without a new quote", async (t) => {
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const inputs = { upload_id: source.id, target_locales: ["fr"] };
+  const { body: quote } = await mcp.call("sakyti_quote", inputs);
+  const args = { ...inputs, mode: quote.candidate.mode, quote_id: quote.candidate.quote_id, start_key: "original_order" };
+  fake.failNext = [{ method: "POST", pattern: /\/orders$/, times: 4, after: true, cut: true }];
+  const lost = await mcp.call("sakyti_localize", args);
+  assert.deepEqual([lost.isError, lost.body.error.code], [true, "no_answer"]);
+  assert.match(lost.body.hint, /order_id.*sakyti_order_status/);
+  assert.match(lost.body.hint, /sakyti_localize.*same arguments.*quote_id/);
+  assert.match(lost.body.hint, /start_key.*omitted/);
+  const { body } = await mcp.call("sakyti_localize", args);
+  const orders = [...fake.orders.values()].filter((order) => order.upload_id === source.id);
+  assert.equal(orders.length, 1);
+  assert.deepEqual([body.order_id, body.replayed], [orders[0].id, true]);
+  const starts = fake.sent("POST", /\/orders$/).map((r) => r.json.start);
+  assert.ok(starts.every((s) => s.start_key === args.start_key && s.quote_id === args.quote_id));
+  assert.equal(fake.sent("POST", /\/quote$/).length, 1);
+  assert.equal(fake.requests.length, starts.length + 1);
 });

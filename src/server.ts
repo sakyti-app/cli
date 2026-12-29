@@ -53,6 +53,8 @@ export const TOOL_NAMES = [
   "sakyti_pull_delivery",
 ] as const;
 
+type ToolName = (typeof TOOL_NAMES)[number];
+
 const INSTRUCTIONS = `Sakyti localizes the string files of the developer's repository.
 Use sakyti_whoami if identity or permissions are unclear. Reuse a known project_id or the one in .sakyti.json.
 Use sakyti_list_projects to find an existing project or sakyti_create_project for a requested new one.
@@ -135,6 +137,18 @@ const REFRESH: Record<string, string> = {
   terms_required: "Ask the developer to sign in to the portal once and accept the current Terms of Service.",
 };
 
+const NO_ANSWER_HINTS: Partial<Record<ToolName, string>> = {
+  sakyti_create_project:
+    "The project may already exist. Retry sakyti_create_project in the same workspace with the same arguments. " +
+    "Reuse the original creation_key. If omitted, let the tool derive it again.",
+  sakyti_localize:
+    "The order may already exist. If you know its order_id, check sakyti_order_status. " +
+    "Otherwise retry sakyti_localize with the same arguments, including quote_id. " +
+    "Reuse the original start_key. If omitted, let the tool derive it again.",
+  sakyti_answer_clarification:
+    "The answer may be saved. Check sakyti_get_clarifications with just this question_id before retrying.",
+};
+
 /** What a tool does to the world, as MCP annotations declare it. */
 interface Hints {
   readOnlyHint: boolean;
@@ -152,7 +166,7 @@ const DESTRUCTIVE: Hints = { readOnlyHint: false, destructiveHint: true };
 /** Reads an order, and with `open_checkout` may POST Checkout: a write, but repeating it is harmless. */
 const CHECKOUT: Hints = { readOnlyHint: false, idempotentHint: true, destructiveHint: false };
 
-function failure(error: unknown, toolName: (typeof TOOL_NAMES)[number]): CallToolResult {
+function failure(error: unknown, toolName: ToolName): CallToolResult {
   if (error instanceof SakytiApiError) {
     const orderId = error.params.order_id;
     // The server committed the order before a later step (Stripe Checkout) failed.
@@ -176,9 +190,7 @@ function failure(error: unknown, toolName: (typeof TOOL_NAMES)[number]): CallToo
     return text({ error: { code: "refused_locally" }, hint: error.message }, true);
   }
   if (error instanceof SakytiTransportError) {
-    const next = toolName === "sakyti_answer_clarification"
-      ? "The answer may be saved. Check sakyti_get_clarifications with just this question_id before retrying."
-      : "Retry shortly.";
+    const next = NO_ANSWER_HINTS[toolName] ?? "Retry shortly.";
     return text({ error: { code: "no_answer" }, hint: `${error.message}. ${next}` }, true);
   }
   return text({ error: { code: "internal" }, hint: error instanceof Error ? error.message : String(error) }, true);
@@ -313,7 +325,7 @@ function questionView(q: QuestionDetail) {
 export function createMcpServer(options: ServerOptions): McpServer {
   const server = new McpServer({ name: "sakyti", version: VERSION }, { instructions: INSTRUCTIONS });
   const tool = <Shape extends z.ZodRawShape>(
-    name: (typeof TOOL_NAMES)[number],
+    name: ToolName,
     description: string,
     shape: Shape,
     hints: Hints,
@@ -394,8 +406,10 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_list_project_files",
-    "List one project's file metadata and per-language state in one response. Match sources[].lineage_upload_id to find latest_upload_id. " +
-      "After a replacement is accepted, use update_offers for sakyti_quote. Track orders with sakyti_order_status.",
+    "List one project's file metadata and per-language state without pagination. " +
+      "Match sources[].lineage_upload_id to find a missing latest_upload_id. Check update_offers after a replacement is accepted. " +
+      "sources=[] means no current accepted sources. update_offers=[] means no updates to quote now, even for delivered files. " +
+      "Track orders with sakyti_order_status.",
     {
       project_id: ID.describe(
         "Project UUID this key can read. Reuse project_id from .sakyti.json or id from sakyti_create_project. " +
@@ -601,9 +615,10 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_get_clarifications",
-    "List optional localization questions or read one by ID. Results include evidence rows (client_key, excerpt), " +
-      "options, recommended_option and guidance. Check the code first and ask the developer about product choices. " +
-      "Use sakyti_answer_clarification with the question's id only if can_answer is true and the key has write scope.",
+    "Read one optional localization question with question_id alone (one request). Narrow lists with project_id, status and limit. " +
+      "A list takes one request plus one detail request per result. " +
+      "Returns evidence rows (client_key, excerpt), options, recommended_option and guidance. " +
+      "Check the code and ask the developer about product choices. Use sakyti_answer_clarification only with write scope and can_answer=true.",
     {
       project_id: ID.optional().describe(
         "List one project's questions by UUID (project_id in .sakyti.json or id from sakyti_list_projects). " +
