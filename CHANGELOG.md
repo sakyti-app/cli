@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15 (2026-12-29)
+
+- Reuse the project ID from an accepted replacement and look up update offers once per project. This avoids extra searches and keeps projects with the same name separate.
+- For price checks, report the quoted subtotal, including any minimum charge. If a requested free sample is unavailable, stop and explain why.
+- Distinguish a blocking unpaid order from a failed Checkout request. While payment authorization is pending, check the existing order without reopening Checkout.
+- Explain how to recover from conflicting retries, missing permissions and stale file versions. Agents can also download an available sample or full delivery directly by ID.
+
 ## 0.1.14 (2026-12-29)
 
 - Show each run's `failure_code` in `sakyti_localize` and `sakyti_order_status`. A completed order may include failed languages. Agents can check all runs together.
