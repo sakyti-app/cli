@@ -385,6 +385,20 @@ test("--sample with an update (--mode update or --update-mode) is refused before
   assert.equal(fake.requests.length, 0);
 });
 
+test("push leaves a blocking unpaid order alone instead of looking it up as a new order", async () => {
+  const { repo, app } = await twoUiFiles();
+  const prior = fake.makeOrder(app, ["ja"], "start", 1200, null);
+  const params = { order_id: prior.id, recovery: "cancel_unpaid" };
+  fake.failNext = [{ method: "POST", pattern: /\/orders$/, times: 1, status: 409, body: { code: "payment_pending", params } }];
+  const result = await sakyti(repo, ["push", "app/ui.json", "--json"]);
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  const [line] = JSON.parse(result.stdout).results[0].results;
+  assert.deepEqual([line.error.code, line.error.params], ["payment_pending", params]);
+  assert.equal(fake.sent("GET", /\/orders\//).length, 0);
+  assert.equal(line.recovery, undefined);
+  assert.equal(line.order, undefined);
+});
+
 test("a paid order whose Checkout fails after admission keeps and prints its order and payment ids", async () => {
   const { project, repo } = await twoUiFiles();
   const paidOrders = () => [...fake.orders.values()].filter((o) => o.project_id === project.id && o.requires_payment);

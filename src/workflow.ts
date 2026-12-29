@@ -22,7 +22,7 @@
 import { createHash } from "node:crypto";
 
 import type { SakytiClient } from "./client.js";
-import { hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
+import { checkoutRecovery, hintOf, SakytiApiError, SakytiDeliveryError, SakytiTransportError, SakytiUsageError } from "./errors.js";
 import type { FileMapping } from "./manifest.js";
 import { commitWrites, planWrite, protectedReason, relativeSegments, type PlannedWrite, UnsafePathError } from "./paths.js";
 import {
@@ -427,11 +427,11 @@ async function order(
     }
     if (!(error instanceof SakytiApiError)) throw error;
     result.error = { status: error.status, code: error.code, hint: error.hint, params: error.params };
-    const { order_id: orderId, payment_id: paymentId } = error.params;
-    if (typeof orderId === "string") {
-      result.recovery = { order_id: orderId, payment_id: typeof paymentId === "string" ? paymentId : null };
+    const recovery = checkoutRecovery(error.params);
+    if (recovery) {
+      result.recovery = recovery;
       try {
-        result.order = await ctx.client.getOrder(orderId);
+        result.order = await ctx.client.getOrder(recovery.order_id);
       } catch (lookup) {
         if (!(lookup instanceof SakytiApiError || lookup instanceof SakytiTransportError)) throw lookup;
       }

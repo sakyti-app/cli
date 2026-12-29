@@ -27,10 +27,9 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
     "The offer changed since the quote (price, free balance or what can be started). Quote again " +
     "and start a candidate of the new quote.",
   payment_pending: () =>
-    "A paid order for this file and language is waiting for payment. Pay for it or cancel it in " +
-    "the portal first; an unattended client never replaces it.",
+    "An existing order is waiting for payment. Ask the developer to pay for it or cancel it in the portal before starting another order.",
   sample_unavailable: (params) =>
-    `No free sample is available for this order${params.reason ? ` (${params.reason})` : ""}. Order the full file instead.`,
+    `No free sample is available${params.reason ? ` (${params.reason})` : ""}. Stop here. Quote the full file only if the developer requests it.`,
   offer_mismatch: (params) =>
     `The quote offers no candidate for this action${params.kind ? ` (it is ${params.kind})` : ""}. Quote again.`,
   sample_in_flight: () => "A free sample of this file and language is still running. Wait for it to finish.",
@@ -122,12 +121,16 @@ const HINTS: Record<string, (params: Params, field: string | null) => string> = 
   conflict: () => "Another request changed the same thing at the same time. Retry.",
 };
 
-/** A refusal that names a committed order (`order_id`): what exists, and how to resume it. */
+/** Checkout errors carry both IDs. A blocking unpaid order can supply order_id alone. */
+export function checkoutRecovery(params: Params) {
+  const { order_id, payment_id } = params;
+  return typeof order_id === "string" && typeof payment_id === "string" ? { order_id, payment_id } : null;
+}
+
 function recoveryHint(params: Params): string {
-  const orderId = params.order_id;
-  if (typeof orderId !== "string") return "";
-  const payment = typeof params.payment_id === "string" ? ` (payment ${params.payment_id})` : "";
-  return ` The order ${orderId}${payment} was created and waits for payment; open Checkout again with \`sakyti orders ${orderId} --checkout\` or pay in the portal.`;
+  const recovery = checkoutRecovery(params);
+  if (!recovery) return "";
+  return ` The order ${recovery.order_id} (payment ${recovery.payment_id}) exists. Reopen Checkout with \`sakyti orders ${recovery.order_id} --checkout\` or pay in the portal.`;
 }
 
 export class SakytiApiError extends Error {
