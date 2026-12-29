@@ -89,6 +89,8 @@ test("tools/list explains project and question lookup before the first API call"
     assert.match(files.description, /project_id/);
     assert.match(files.description, /once per project_id/i);
     assert.match(files.description, /project_id.*sakyti_upload_file/i);
+    assert.match(files.description, /sakyti_list_projects.*name/i);
+    assert.match(files.inputSchema.properties.project_id.description, /same name|duplicate names/i);
     assert.match(files.description, /checking\[\]\.status.*refused\[\]\.rejection_code/);
     assert.match(files.description, /glossaries\[\]\.id.*references\[\]\.id/);
     assert.match(files.description, /404.*access/);
@@ -786,6 +788,29 @@ test("uploads stay inside the workspace and away from secrets", async () => {
   } finally {
     await mcp.close();
   }
+});
+
+test("a replacement identifies the correct project even when names and filenames collide", async (t) => {
+  const project = fake.project("Mobile");
+  const similar = fake.project("Mobile");
+  const prior = fake.acceptedUpload(project.id, "ui.json", "Menu");
+  fake.delivered(prior, "fr");
+  const other = fake.acceptedUpload(similar.id, "ui.json", "Menu");
+  fake.delivered(other, "fr");
+  fake.acceptedUpload(similar.id, "ui.json", "Play", other.id);
+  const mcp = await connect(await scratch({ "ui.json": "Start" }));
+  t.after(mcp.close);
+  const args = { project_id: project.id, path: "ui.json", supersedes_upload_id: prior.id };
+  const { body } = await mcp.call("sakyti_upload_file", args);
+  assert.ok(body.next_step.includes("project_id " + project.id));
+  assert.doesNotMatch(body.next_step, /sakyti_list_projects\b/);
+  const { body: files } = await mcp.call("sakyti_list_project_files", { project_id: args.project_id });
+  assert.deepEqual(files.update_offers.map((o) => o.upload_id), [body.upload.id]);
+  assert.deepEqual(fake.requests.map((r) => r.path), [
+    `/api/v1/projects/${project.id}/uploads`,
+    `/api/v1/uploads/${body.upload.id}`,
+    `/api/v1/projects/${project.id}/files`,
+  ]);
 });
 
 test("one project read covers a batch of replacements and preserves the previous source after rejection", async (t) => {

@@ -292,7 +292,7 @@ function uploadNextStep(upload: Upload): string {
   return (
     findings +
     (upload.supersedes_upload_id
-      ? "After the replacements finish checking, call sakyti_list_project_files once for this project. " +
+      ? `After the replacements finish checking, call sakyti_list_project_files once with project_id ${upload.project_id}. ` +
         "Match update_offers by upload.id and target_locale for one quote per upload. " +
         "Report languages with no offer. Never fall back to a full order."
       : "Call sakyti_quote with upload.id as upload_id and the requested target_locales.")
@@ -481,16 +481,16 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_list_project_files",
-    "List a project's files and deliveries (read scope). After replacements, call once per project_id using the UUID you passed to sakyti_upload_file. " +
+    "Find a project's current files, update offers and delivery IDs (read scope). Use sakyti_list_projects only for name lookup. " +
       "For an accepted new file, go straight to sakyti_quote.\n" +
-      "The unpaginated result can be large. On 404 check project access.\n" +
-      "- Use lineage_upload_id across renames to find latest_upload_id. sources=[] means no accepted sources.\n" +
+      "After replacements, call once per project_id used with sakyti_upload_file. The unpaginated result can be large. On 404 check project access.\n" +
+      "- Match sources by lineage_upload_id to find latest_upload_id across renames. sources=[] means none accepted.\n" +
       "- Inspect checking[].status and refused[].rejection_code. Select attachments by glossaries[].id or references[].id.\n" +
       "- Match update_offers by upload_id and target_locale. update_offers=[] means no updates to quote. Never substitute a full order.\n" +
       "- Pass sources[].languages[].delivery_id (last full copy) or sample_delivery_id to sakyti_pull_delivery. Track pending updates with sakyti_order_status.",
     {
       project_id: ID.describe(
-        "Use project_id from .sakyti.json, id from sakyti_create_project or plan.project_id from sakyti_quote. Use sakyti_list_projects only for name lookup.",
+        "Reuse project_id from .sakyti.json, id from sakyti_create_project or plan.project_id from sakyti_quote. If sakyti_list_projects returns duplicate names, confirm the intended UUID before choosing.",
       ),
     },
     READ,
