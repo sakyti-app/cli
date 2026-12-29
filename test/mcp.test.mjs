@@ -86,6 +86,7 @@ test("tools/list explains project and question lookup before the first API call"
     assert.deepEqual(files.inputSchema.required, ["project_id"]);
     assert.match(files.inputSchema.properties.project_id.description, /sakyti_list_projects/);
     assert.match(files.description, /project_id/);
+    assert.match(files.description, /once per project_id/i);
     assert.match(files.description, /sakyti_list_projects/);
     assert.match(files.description, /checking.*refused.*glossaries.*references/);
     assert.match(files.description, /unpaginated|without pagination/i);
@@ -117,6 +118,7 @@ test("tools/list explains project and question lookup before the first API call"
     assert.match(questions.description, /question_id alone.*one request/i);
     assert.match(questions.description, /project_id.*status.*limit/);
     assert.match(questions.description, /one (detail )?request per (question|result)/i);
+    assert.match(questions.description, /limit=1.*two requests/i);
     assert.match(questions.description, /no pagination/i);
     assert.match(questions.description, /reuse.*details/i);
     assert.match(questions.description, /questions=\[\].*no (visible )?match/i);
@@ -251,6 +253,22 @@ test("awaiting_payment alone never requests a checkout link while confirmation i
   assert.deepEqual(fake.requests.map((r) => [r.method, r.path]), [["GET", `/api/v1/orders/${order.id}`]]);
 });
 
+test("a payment change during Checkout directs the next check to the same order without reopening it", async (t) => {
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Play.\n");
+  const order = fake.makeOrder(source, ["fr"], "start", 1200, null);
+  const params = { order_id: order.id, payment_id: order.payment_id };
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  for (const code of ["authorization_pending", "order_changed"]) {
+    fake.failNext = [{ method: "POST", pattern: /\/checkout$/, times: 1, status: 409, body: { code, params } }];
+    const { body } = await mcp.call("sakyti_order_status", { order_id: order.id, open_checkout: true });
+    assert.deepEqual(body.error, { status: 409, code, params, field: null });
+    assert.match(body.next_step, /sakyti_order_status.*without open_checkout/);
+    assert.doesNotMatch(body.hint + body.next_step, /--checkout|open_checkout=true|pay in the portal/);
+  }
+  assert.deepEqual(fake.requests.map((r) => r.method), ["GET", "POST", "GET", "POST"]);
+});
+
 test("run_status reads one run at a time and preserves failure and not-found details", async (t) => {
   const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
   const order = fake.makeOrder(source, ["fr"], "start", 0, null);
@@ -285,6 +303,7 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(byName.sakyti_create_project.description, /creation_key/);
   assert.match(byName.sakyti_upload_file.description, /supersedes_upload_id/);
   assert.match(byName.sakyti_upload_file.description, /timed_out/);
+  assert.match(byName.sakyti_upload_file.description, /replayed/);
   assert.match(upload.project_id.description, /sakyti_create_project/);
   assert.match(upload.supersedes_upload_id.description, /latest_upload_id/);
   assert.match(upload.supersedes_upload_id.description, /sakyti_list_project_files/);
@@ -297,6 +316,8 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(byName.sakyti_quote.description, /next_step.*candidate.*plan\.country/);
   assert.match(byName.sakyti_quote.description, /sample=true/);
   assert.match(byName.sakyti_quote.description, /candidate=null/);
+  assert.match(byName.sakyti_quote.description, /subtotal_minor/);
+  assert.match(byName.sakyti_quote.description, /quote_changed/);
   assert.match(byName.sakyti_localize.description, /sakyti_quote.*next_step/);
   assert.match(byName.sakyti_localize.description, /candidate\.updates.*omit target_locales/i);
   assert.match(byName.sakyti_localize.description, /start_key/);
@@ -310,6 +331,8 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(order, /runs\[\]\.status.*failure_code/);
   assert.match(order, /sakyti_run_status.*step counts/);
   assert.match(order, /requires_payment=false/);
+  assert.match(order, /checkout_url=null/);
+  assert.match(order, /unpaginated|without pagination/i);
   assert.match(answer.question_id.description, /sakyti_get_clarifications/);
   assert.match(answer.option.description, /options/);
   assert.match(answer.note.description, /option/);
@@ -403,6 +426,19 @@ test("a whole-free quote uses its sample mode and returns ready deliveries witho
   assert.deepEqual(fake.requests.map((r) => r.path), ["quote", "orders"].map((s) => `/api/v1/uploads/${source.id}/${s}`));
   assert.deepEqual(fake.requests[1].json.glossary_upload_ids, []);
   assert.equal(fake.requests[1].json.start.rights_attested, false);
+});
+
+test("a price inquiry can stop after one quote with the subtotal and all language prices", async (t) => {
+  fake.paidLocales.add("fr");
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_quote", { upload_id: source.id, target_locales: ["fr", "de"] });
+  const { price } = body.candidate;
+  assert.deepEqual([body.amount, price.subtotal_minor, price.currency], ["$12.00", 1200, "usd"]);
+  assert.deepEqual(price.lines.map((l) => [l.target_locale, l.price_minor]), [["fr", 1200], ["de", 0]]);
+  assert.match(body.next_step, /price.*stop.*sakyti_localize/i);
+  assert.deepEqual(fake.requests.map((r) => r.path), [`/api/v1/uploads/${source.id}/quote`]);
 });
 
 test("a missing billing country holds up paid orders but leaves the free candidate usable", async (t) => {
@@ -513,7 +549,7 @@ test("a new version's update offers are read after acceptance and one language's
   const mcp = await connect(workspace);
   try {
     const uploaded = await mcp.call("sakyti_upload_file", { project_id: project.id, path: "ui.json", supersedes_upload_id: first.id });
-    assert.match(uploaded.body.next_step, /sakyti_list_project_files now/);
+    assert.match(uploaded.body.next_step, /sakyti_list_project_files once/);
     const files = await mcp.call("sakyti_list_project_files", { project_id: project.id });
     const [offer] = files.body.update_offers;
     assert.deepEqual([offer.upload_id, offer.target_locale, offer.delivery_line_id, offer.base_run_id], [uploaded.body.upload.id, "fr", series.seriesId, series.baseRunId]);
@@ -680,6 +716,38 @@ test("uploads stay inside the workspace and away from secrets", async () => {
   }
 });
 
+test("one project read covers a batch of replacements and preserves the previous source after rejection", async (t) => {
+  const project = fake.project();
+  const mcp = await connect(await scratch({ "app/ui.json": "A", "web/ui.json": "B", "bad.bin": "C" }));
+  t.after(mcp.close);
+  fake.verdicts.set("bad.bin", "rejected");
+  const accepted = [];
+  const current = [];
+  for (const path of ["app/ui.json", "web/ui.json", "bad.bin"]) {
+    const prior = fake.acceptedUpload(project.id, "ui.json", path);
+    fake.delivered(prior, "fr");
+    const { body } = await mcp.call("sakyti_upload_file", { project_id: project.id, path, supersedes_upload_id: prior.id });
+    if (path === "bad.bin") {
+      assert.equal(body.upload.status, "rejected");
+      assert.match(body.next_step, /previous.*current/i);
+      assert.doesNotMatch(body.next_step, /sakyti_quote/);
+      current.push(prior.id);
+    } else {
+      assert.equal(body.upload.status, "accepted");
+      assert.match(body.next_step, /sakyti_list_project_files once.*project/i);
+      accepted.push(body.upload.id);
+      current.push(body.upload.id);
+    }
+  }
+  const { body } = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+  assert.equal(body.sources.length, 3);
+  assert.deepEqual(new Set(body.sources.map((s) => s.latest_upload_id)), new Set(current));
+  assert.deepEqual(new Set(body.update_offers.map((o) => o.upload_id)), new Set(accepted));
+  assert.equal(body.refused[0].filename, "bad.bin");
+  assert.deepEqual(body.sources.map((s) => s.versions).sort(), [1, 2, 2]);
+  assert.equal(fake.sent("GET", /\/files$/).length, 1);
+});
+
 test("an empty project returns empty source and offer lists in one request", async (t) => {
   fake.delivered(fake.acceptedUpload(fake.project().id, "other.json", "Play.\n"), "fr");
   const project = fake.project();
@@ -763,6 +831,25 @@ test("no matching questions ends the search, while a missing question ID returns
   const missing = await mcp.call("sakyti_get_clarifications", { question_id: id });
   assert.deepEqual([missing.isError, missing.body.error.status, missing.body.error.code], [true, 404, "not_found"]);
   assert.deepEqual(fake.requests.map((r) => r.path), ["/api/v1/clarifications", `/api/v1/clarifications/${id}`]);
+});
+
+test("clarifications name the missing scope without an identity check or unrelated billing request", async (t) => {
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const q = fake.question(fake.project().id);
+  for (const [tool, args, scope] of [
+    ["sakyti_get_clarifications", { question_id: q.id }, "read"],
+    ["sakyti_answer_clarification", { question_id: q.id, option: "place" }, "write"],
+  ]) {
+    const method = scope === "read" ? "GET" : "POST";
+    fake.failNext = [{ method, pattern: /\/clarifications\//, times: 1, status: 403, body: { code: "insufficient_scope", params: { scope } } }];
+    const { body } = await mcp.call(tool, args);
+    assert.equal(body.error.params.scope, scope);
+    assert.ok(body.next_step.includes(scope));
+    assert.doesNotMatch(body.hint + body.next_step, /billing|sakyti_whoami/i);
+  }
+  const path = `/api/v1/clarifications/${q.id}`;
+  assert.deepEqual(fake.requests.map((r) => r.path), [path, `${path}/answer`]);
 });
 
 test("a clarification limit caps the detailed results without advancing on repeat", async (t) => {
