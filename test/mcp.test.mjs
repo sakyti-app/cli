@@ -22,6 +22,7 @@ beforeEach(() => {
   fake.checkReads = 1;
   fake.verdicts.clear();
   fake.paidLocales = new Set();
+  fake.failLocales = new Set();
   fake.country = "US";
   fake.answerConflict = null;
   fake.deliveryNames = null;
@@ -87,7 +88,11 @@ test("tools/list explains project and question lookup before the first API call"
     assert.match(files.description, /unpaginated|without pagination/i);
     assert.match(files.description, /lineage_upload_id.*latest_upload_id/);
     assert.match(files.description, /sources=\[\].*accepted/i);
+    assert.match(files.description, /new file.*sakyti_quote/i);
+    assert.match(files.description, /update_offers.*upload_id.*target_locale/);
     assert.match(files.description, /update_offers=\[\].*no updates/i);
+    assert.match(files.description, /never.*full order/i);
+    assert.match(files.description, /sources\[\]\.languages\[\]\.delivery_id.*sakyti_pull_delivery/);
     assert.match(files.description, /sakyti_order_status/);
     assert.doesNotMatch(files.description, /delivery_line_id|base_run_id/);
 
@@ -105,10 +110,12 @@ test("tools/list explains project and question lookup before the first API call"
     assert.match(status.description, /defaulted/);
     assert.deepEqual([status.default, limit.default], ["open", 20]);
     assert.deepEqual([limit.type, limit.minimum, limit.maximum], ["integer", 1, 100]);
-    assert.ok(limit.description.trim());
+    assert.match(limit.description, /narrow.*(increase|raise)/i);
     assert.match(questions.description, /question_id alone.*one request/i);
     assert.match(questions.description, /project_id.*status.*limit/);
     assert.match(questions.description, /one (detail )?request per (question|result)/i);
+    assert.match(questions.description, /no pagination/i);
+    assert.match(questions.description, /reuse.*details/i);
     assert.match(questions.description, /sakyti_answer_clarification/);
   } finally {
     await mcp.close();
@@ -196,6 +203,34 @@ test("one order read covers multiple runs and its delivery_id skips a run lookup
   assert.equal(fake.sent("GET", /\/runs\//).length, 0);
 });
 
+test("a completed order can include a failed language and reports why without reading individual runs", async (t) => {
+  fake.failLocales.add("de");
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const inputs = { upload_id: source.id, target_locales: ["fr", "de"] };
+  const { body: quote } = await mcp.call("sakyti_quote", inputs);
+  const { mode, quote_id } = quote.candidate;
+  const { body: order } = await mcp.call("sakyti_localize", { ...inputs, mode, quote_id });
+  const { body: status } = await mcp.call("sakyti_order_status", { order_id: order.order_id });
+  for (const result of [order, status]) {
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.runs.map((r) => [r.target_locale, r.status, r.failure_code, Boolean(r.delivery_id)]), [
+      ["fr", "succeeded", null, true],
+      ["de", "failed", "engine_failed", false],
+    ]);
+    assert.match(result.next_step, /at least one language/i);
+    assert.match(result.next_step, /failure_code/);
+    assert.match(result.next_step, /succeeded.*delivery_id.*sakyti_pull_delivery/);
+    assert.doesNotMatch(result.next_step, /sakyti_(order|run)_status/);
+  }
+  assert.deepEqual(fake.requests.map((r) => r.path), [
+    `/api/v1/uploads/${source.id}/quote`,
+    `/api/v1/uploads/${source.id}/orders`,
+    `/api/v1/orders/${order.order_id}`,
+  ]);
+});
+
 test("awaiting_payment alone never requests a checkout link while confirmation is pending", async (t) => {
   const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
   const order = fake.makeOrder(source, ["fr"], "start", 1200, null);
@@ -249,17 +284,25 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.equal(quote.updates.items.properties.mode.default, "complete");
   assert.equal(quote.update.properties.mode.default, undefined);
   assert.ok(quote.update.required.includes("mode"));
+  assert.match(byName.sakyti_quote.description, /next_step.*candidate.*plan\.country/);
+  assert.match(byName.sakyti_localize.description, /sakyti_quote.*next_step/);
+  assert.match(byName.sakyti_localize.description, /candidate\.updates.*omit target_locales/i);
   assert.match(start.quote_id.description, /candidate\.quote_id/);
   assert.match(start.updates.description, /candidate\.updates/);
   assert.match(status.order_id.description, /sakyti_localize/);
   assert.equal(status.open_checkout.default, false);
-  assert.match(byName.sakyti_order_status.description, /open_checkout=true.*requires_payment/);
+  const order = byName.sakyti_order_status.description;
+  assert.match(order, /open_checkout=true.*requires_payment/);
+  assert.match(order, /completed.*at least one language/i);
+  assert.match(order, /runs\[\]\.status.*failure_code/);
+  assert.match(order, /sakyti_run_status.*step counts/);
   assert.match(answer.question_id.description, /sakyti_get_clarifications/);
   assert.match(answer.option.description, /options/);
   assert.match(answer.note.description, /option/);
   assert.match(byName.sakyti_answer_clarification.description, /status=answered/);
   assert.match(byName.sakyti_answer_clarification.description, /rework_run_id.*null.*sakyti_run_status/);
   assert.match(pull.delivery_id.description, /sakyti_order_status/);
+  assert.match(pull.delivery_id.description, /sakyti_list_project_files.*older/i);
   assert.equal(pull.path_pattern.default, "{filename}");
   assert.match(byName.sakyti_pull_delivery.description, /delivery_id.*sakyti_order_status.*sakyti_run_status/);
   assert.match(byName.sakyti_pull_delivery.description, /overwrit/i);
@@ -514,12 +557,14 @@ test("a language the new version changes nothing in is named and left out of the
   const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
   try {
     const { upload_id, offers } = await newerVersion(mcp, ["fr", "de", "ja"]);
-    const { candidate } = (await mcp.call("sakyti_quote", { upload_id, updates: targets(offers) })).body;
+    const { candidate, next_step } = (await mcp.call("sakyti_quote", { upload_id, updates: targets(offers) })).body;
+    assert.match(next_step, /candidate\.updates.*without target_locales/);
     assert.deepEqual(candidate.unchanged_targets, ["de"]);
     assert.deepEqual(candidate.updates.map((u) => u.target_locale), ["fr", "ja"]);
     const order = await mcp.call("sakyti_localize", { upload_id, mode: "update", quote_id: candidate.quote_id, updates: candidate.updates });
     assert.equal(order.isError, false, JSON.stringify(order.body));
     assert.deepEqual(order.body.runs.map((r) => [r.target_locale, r.kind]), [["fr", "update"], ["ja", "update"]]);
+    assert.deepEqual(fake.sent("POST", /\/orders$/).map((r) => r.json.target_locales), [["fr", "ja"]]);
 
     fake.unchangedLocales = new Set(["de"]);
     const nothing = await mcp.call("sakyti_quote", { upload_id, updates: targets(offers).slice(1, 2) });
@@ -630,6 +675,28 @@ test("a known project needs one read and can have a delivery with no update offe
   }
 });
 
+test("a pending update leaves the previous full delivery available without an order or run lookup", async (t) => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  const previous = fake.delivered(source, "fr");
+  fake.delivered(source, "de");
+  const mcp = await connect(await scratch({ "ui.json": "Start now.\n" }));
+  t.after(mcp.close);
+  const { body: replacement } = await mcp.call("sakyti_upload_file", {
+    project_id: project.id, path: "ui.json", supersedes_upload_id: source.id,
+  });
+  fake.setState(source.lineage_upload_id, "fr", "in_progress");
+  const { body: files } = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+  assert.deepEqual(files.update_offers.map((o) => [o.upload_id, o.target_locale]), [[replacement.upload.id, "de"]]);
+  const french = files.sources[0].languages.find((l) => l.target_locale === "fr");
+  assert.deepEqual([french.state, french.delivery_id], ["in_progress", previous.deliveryId]);
+  const { body: pulled } = await mcp.call("sakyti_pull_delivery", { delivery_id: french.delivery_id, out_dir: "out" });
+  assert.deepEqual(pulled.written, ["out/ui.fr.json"]);
+  assert.equal(fake.sent("GET", /\/projects\/[^/]+\/files$/).length, 1);
+  assert.equal(fake.sent("GET", /\/(orders|runs)\//).length, 0);
+  assert.match(replacement.next_step, /no offer.*full order/i);
+});
+
 test("clarification lists use the advertised defaults and forward explicit filters", async () => {
   const project = fake.project();
   const waiting = fake.question(project.id);
@@ -650,14 +717,15 @@ test("clarification lists use the advertised defaults and forward explicit filte
   }
 });
 
-test("a clarification limit bounds detail requests to the requested project and status", async (t) => {
+test("a clarification limit caps the detailed results without advancing on repeat", async (t) => {
   const project = fake.project();
   fake.question(fake.project().id);
   fake.question(project.id, { status: "answered", can_answer: false });
   const waiting = Array.from({ length: 3 }, () => fake.question(project.id));
   const mcp = await connect(await scratch());
   t.after(mcp.close);
-  const { body } = await mcp.call("sakyti_get_clarifications", { project_id: project.id, status: "open", limit: 2 });
+  const filter = { project_id: project.id, status: "open", limit: 2 };
+  const { body } = await mcp.call("sakyti_get_clarifications", filter);
   const ids = body.questions.map((q) => q.id);
   assert.equal(ids.length, 2);
   assert.equal(new Set(ids).size, 2);
@@ -666,6 +734,11 @@ test("a clarification limit bounds detail requests to the requested project and 
     "/api/v1/clarifications",
     ...ids.map((id) => `/api/v1/clarifications/${id}`),
   ]);
+  const { body: repeated } = await mcp.call("sakyti_get_clarifications", filter);
+  assert.deepEqual(repeated.questions, body.questions);
+  assert.equal(fake.requests.length, 6);
+  const { body: expanded } = await mcp.call("sakyti_get_clarifications", { ...filter, limit: 3 });
+  assert.deepEqual(new Set(expanded.questions.map((q) => q.id)), new Set(waiting.map((q) => q.id)));
 });
 
 test("question_id skips the list even when valid list filters would exclude the question", async () => {

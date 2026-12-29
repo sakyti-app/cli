@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14 (2026-12-29)
+
+- Show each run's `failure_code` in `sakyti_localize` and `sakyti_order_status`. A completed order may include failed languages. Agents can check all runs together.
+- Explain when to quote a new file directly and how to match update offers for a replacement. An existing delivery can still be the previous version while an update is pending.
+- Clarify that question lists have no pagination. Agents can reuse the details already returned and narrow the filters to avoid repeated requests.
+- Follow the quote's `next_step` before ordering. For updates, copy `candidate.updates` exactly and omit `target_locales` so unchanged languages stay out of the order.
+
 ## 0.1.13 (2026-12-29)
 
 - Explain what empty `sources` and `update_offers` mean in `sakyti_list_project_files`. A delivered file can have no updates available.

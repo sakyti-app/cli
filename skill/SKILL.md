@@ -58,20 +58,22 @@ Reuse a known accepted upload for an unchanged file. For a new or changed file, 
 
 ## 4. Quote and start
 
-- A new file: `sakyti_quote` with `target_locales` (and `sample: true` only when the developer asked
-  for a free sample). It returns the server's plan and the one `candidate` it would start, with that
-  candidate's `mode`, `quote_id` and price. Call `sakyti_localize` once with the same upload, languages,
+Follow the quote's `next_step` even when it returns a candidate. A paid order needs a billing country first.
+
+- For a new file, pass its accepted upload ID directly to `sakyti_quote` with `target_locales`. Add
+  `sample: true` only for a requested free sample. The quote returns the plan and one `candidate` with
+  its `mode`, `quote_id` and price. Call `sakyti_localize` once with the same upload, languages,
   attachment choices and the candidate's `mode` and `quote_id`. A `whole_free` file uses `mode: "sample"`
   for the entire file. A quote that returns no candidate names the reason in `next_step` (for example an
   unpaid order the developer must cancel in the portal first): tell the developer, never work
   around it. `quote_changed` means quote again.
-- A new version of a delivered file: only after it is accepted, call `sakyti_list_project_files` and
-  take the `update_offers` whose `upload_id` is this upload. Quote all the languages to update together:
-  `sakyti_quote` with `updates: [{target_locale, delivery_line_id, base_run_id}, ...]`, one entry per
-  language from its offer, and no `target_locales`. Then call `sakyti_localize` once with `mode: "update"`,
-  the candidate's `quote_id`, and `updates` set to the candidate's `updates`. That is one order, and one
-  `checkout_url` when it is paid. The candidate's `updates` leave out its `unchanged_targets`: languages this
-  version changes nothing in, which are not ordered or charged.
+- Once a replacement is accepted, call `sakyti_list_project_files` and match `update_offers` by
+  `upload_id` and requested `target_locale`. Call `sakyti_quote` once per upload with
+  `updates: [{target_locale, delivery_line_id, base_run_id}, ...]`, one entry per matching language.
+  Call `sakyti_localize` once with `mode: "update"`, the candidate's `quote_id`, and the exact
+  `candidate.updates` as `updates`. Omit `target_locales` from both calls. This produces one order
+  and one `checkout_url` if paid. The quote excludes `unchanged_targets` from `candidate.updates`,
+  so those languages incur no charge.
   Each entry's `mode` is `complete` when left out, and every entry has the same one. Use
   `mode: "additions"` only when the upload holds just the new and changed entries. XLIFF, PO,
   CSV/TSV/XLSX (with a key/ID column), XML and JSON lists of records can take it; unkeyed CSV, TSV
@@ -88,15 +90,18 @@ Reuse a known accepted upload for an unchanged file. For a new or changed file, 
 
 ## 5. Wait
 
-Read the order's `runs` first. For pending runs, poll about once a minute and report the phase.
-Use `sakyti_order_status` (CLI `sakyti orders <id>`) for all runs together or `sakyti_run_status`
-for one run's progress or failure details. Stop polling a run on `succeeded`, `failed` or `cancelled`.
+Read the order's `runs` first. A `completed` order delivered at least one language. Check each requested
+language and report failed or cancelled runs with any `failure_code`. Poll pending runs together about
+once a minute with `sakyti_order_status` (CLI `sakyti orders <id>`). Use `sakyti_run_status` for one run's
+step counts or a rework run. Stop polling a run on `succeeded`, `failed` or `cancelled`.
 Pull only a succeeded run with a `delivery_id`. If you already have that ID, skip the status lookup.
 
 ## 6. Answer questions from the code
 
-Use `sakyti_get_clarifications` for the project or a known `question_id`. Unanswered questions keep
-their default. Answer only when `can_answer` is true.
+Use `sakyti_get_clarifications` with a known `question_id` alone or list the project's questions.
+Reuse the returned details. Lists have no pagination and fetch every result's details again on repeat.
+Narrow the filters or increase `limit` only as needed. Unanswered questions keep their default.
+Answer only when `can_answer` is true.
 For each question, search the repository for every row's `client_key` and the code that uses it:
 which UI element shows the string, what each placeholder holds, length limits, plural or gender of
 a variable.
@@ -110,6 +115,10 @@ a variable.
   check that `question_id` before resubmitting. On a conflict, follow `next_step`.
 
 ## 7. Pull and check
+
+To retrieve an existing full delivery, use `sources[].languages[].delivery_id` from
+`sakyti_list_project_files` directly. While an update is pending, this can still be the previous
+version. For the update itself, wait for its run's delivery ID.
 
 Pulling overwrites matching files. Keep the output separate from sources. Call
 `sakyti_pull_delivery` with the run's `delivery_id`, the repository's locale folder as
