@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.12 (2026-12-29)
+
+- Move update batching guidance to `sakyti_quote`. Agents can use one file listing to group matching languages into one quote per upload.
+- Explain when to pass a known `delivery_id` straight to `sakyti_pull_delivery` and skip another status check.
+- Clarify when to answer with an option or a note. Only poll for follow-up work when `rework_run_id` has a value.
+- Distinguish requesting a payment link from checking an order. While payment confirmation is pending, `sakyti_order_status` now tells agents to wait and check again without requesting another link.
+
 ## 0.1.11 (2026-12-28)
 
 - Clarify inputs, defaults and next steps for all 12 MCP tools. Agents can reuse project and delivery IDs, check several runs together and avoid reopening checkout.

@@ -262,6 +262,8 @@ function orderView(order: Order) {
     next = order.checkout_url
       ? `This order costs ${amount}. Show the developer checkout_url privately. Only they open it to confirm the card hold. Then check sakyti_order_status.`
       : `This order costs ${amount} and awaits payment. Reuse the existing checkout_url. Only if a link is needed, call sakyti_order_status with open_checkout=true (billing) or ask the developer to pay in the portal.`;
+  } else if (order.status === "awaiting_payment") {
+    next = "Wait for payment confirmation. Check sakyti_order_status later without open_checkout.";
   } else if (order.status === "active" || order.status === "completed") {
     next = "Use the runs in this response. Pass each succeeded run's available delivery_id directly to sakyti_pull_delivery.";
     if (order.status === "active") next += " Poll sakyti_order_status for pending runs together or sakyti_run_status for one.";
@@ -392,10 +394,8 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_list_project_files",
-    "List one project's file metadata and per-language state without pagination. Match sources by lineage_upload_id " +
-      "and use latest_upload_id as supersedes_upload_id. Once a replacement is accepted, match update_offers by " +
-      "upload_id and requested target_locale. Use one sakyti_quote per upload with an updates entry for each match " +
-      "(target_locale, delivery_line_id, base_run_id). Skip locales without an offer.",
+    "List one project's file metadata and per-language state in one response. Match sources[].lineage_upload_id to find latest_upload_id. " +
+      "After a replacement is accepted, use update_offers for sakyti_quote. Track orders with sakyti_order_status.",
     {
       project_id: ID.describe(
         "Project UUID this key can read. Reuse project_id from .sakyti.json or id from sakyti_create_project. " +
@@ -482,6 +482,10 @@ export function createMcpServer(options: ServerOptions): McpServer {
       "For updates, candidate.updates excludes unchanged_targets. Requote on quote_changed.",
     {
       ...CHOICE,
+      updates: CHOICE.updates.describe(
+        "Match update_offers from sakyti_list_project_files by upload_id and requested target_locale. " +
+          "Send one quote per upload. Include only matching languages, once each, using the same mode. Omit update and target_locales.",
+      ),
       sample: z.boolean().optional().meta({
         default: false,
         description: "Request a free sample instead of the whole file. Incompatible with update and updates. A whole_free plan also uses mode sample.",
@@ -562,14 +566,14 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_order_status",
-    "Read one order and all its runs once. On awaiting_payment, wait for developer confirmation. Poll active orders about once a minute. " +
-      "Stop on completed or cancelled. Inspect runs[].status here and pass each succeeded run's available delivery_id to sakyti_pull_delivery. " +
-      "Use sakyti_run_status for one run's failure or step details.",
+    "Read an order and all its runs. open_checkout=true requests a payment link only if requires_payment is true (billing scope). " +
+      "On awaiting_payment, wait for confirmation. Poll active orders about once a minute until completed or cancelled. " +
+      "Pass each succeeded run's available delivery_id directly to sakyti_pull_delivery.",
     {
       order_id: ID.describe("Order UUID from sakyti_localize or error.params.order_id if Checkout failed after the order was placed."),
       open_checkout: z.boolean().optional().meta({
         default: false,
-        description: "Normal reads return checkout_url=null. Reuse an existing link. True requests one only if payment is required (billing scope). Show it only to the developer.",
+        description: "Omit when polling (checkout_url=null). Reuse a working link. Request a payment link only if needed and show it privately to the developer.",
       }),
     },
     CHECKOUT,
@@ -637,13 +641,13 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_answer_clarification",
-    "Answer a waiting question with write scope when can_answer is true. Check the code or ask the developer about product choices. " +
-      "Changing the default or adding a note can trigger work on a current delivery. Without one, the answer is saved for later. " +
-      "Poll sakyti_run_status only for a non-null rework_run_id.",
+    "Answer with write scope when can_answer is true. Use an exact option if one fits or a note alone if none fits. " +
+      "Changing the default or adding a note can start work on a current delivery. Returns question_id and status=answered. " +
+      "If rework_run_id is null, the answer is saved with no run to poll. Otherwise poll sakyti_run_status.",
     {
-      question_id: ID.describe("Use questions[].id from sakyti_get_clarifications for the waiting question."),
-      option: z.string().max(200).optional().describe("Copy one exact value from options. Omit if only a note fits."),
-      note: z.string().max(20000).optional().describe("Brief context for the answer. A nonblank note is required if option is omitted."),
+      question_id: ID.describe("Use questions[].id from sakyti_get_clarifications. Check the code first and ask the developer about product choices."),
+      option: z.string().max(200).optional().describe("Copy one value from the question's options exactly."),
+      note: z.string().max(20000).optional().describe("Required and nonblank without an option. With an option, add only essential context."),
     },
     ADDITIVE,
     async (args, client) => {
@@ -665,9 +669,9 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_pull_delivery",
-    "Download one available delivery, verify checksums and write its files into the workspace. Matching files are overwritten, " +
-      "so choose a destination separate from sources. Returns written paths and a quality summary. If report is null, " +
-      "the files were still written. Run local checks without pulling again.",
+    "Download a succeeded run's files directly by delivery_id. Check sakyti_order_status (order) or sakyti_run_status (one run) " +
+      "only if readiness is unknown. Verifies checksums and overwrites matching files, so keep output separate from sources. " +
+      "Returns written paths and a quality report. If report is null, run local checks without pulling again.",
     {
       delivery_id: ID.optional().describe(
         "Prefer a succeeded run's delivery_id from sakyti_localize, sakyti_order_status or sakyti_run_status. Takes precedence over run_id.",

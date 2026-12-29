@@ -84,8 +84,16 @@ test("tools/list explains project and question lookup before the first API call"
     const questions = tools.find((t) => t.name === "sakyti_get_clarifications");
     assert.deepEqual(files.inputSchema.required, ["project_id"]);
     assert.match(files.inputSchema.properties.project_id.description, /sakyti_list_projects/);
-    assert.match(files.description, /supersedes_upload_id/);
-    assert.match(files.description, /sakyti_quote/);
+    assert.match(files.description, /lineage_upload_id.*latest_upload_id/);
+    assert.match(files.description, /update_offers.*sakyti_quote/);
+    assert.match(files.description, /sakyti_order_status/);
+    assert.doesNotMatch(files.description, /delivery_line_id|base_run_id/);
+
+    const { updates } = tools.find((t) => t.name === "sakyti_quote").inputSchema.properties;
+    assert.match(updates.description, /update_offers.*upload_id.*target_locale/);
+    assert.match(updates.description, /one quote per upload/i);
+    assert.match(updates.items.properties.delivery_line_id.description, /sakyti_list_project_files/);
+    assert.match(updates.items.properties.base_run_id.description, /offer/);
 
     const { project_id, question_id, status, limit } = questions.inputSchema.properties;
     assert.deepEqual(questions.inputSchema.required ?? [], []);
@@ -183,6 +191,19 @@ test("one order read covers multiple runs and its delivery_id skips a run lookup
   assert.equal(fake.sent("GET", /\/runs\//).length, 0);
 });
 
+test("awaiting_payment alone never requests a checkout link while confirmation is pending", async (t) => {
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const order = fake.makeOrder(source, ["fr"], "start", 1200, null);
+  Object.assign(order, { payment_status: "awaiting_stripe", requires_payment: false });
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_order_status", { order_id: order.id, open_checkout: true });
+  assert.deepEqual([body.status, body.requires_payment, body.checkout_url], ["awaiting_payment", false, null]);
+  assert.match(body.next_step, /sakyti_order_status/);
+  assert.doesNotMatch(body.next_step, /open_checkout=true|sakyti_localize/);
+  assert.deepEqual(fake.requests.map((r) => [r.method, r.path]), [["GET", `/api/v1/orders/${order.id}`]]);
+});
+
 test("run_status reads one run at a time and preserves failure and not-found details", async (t) => {
   const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
   const order = fake.makeOrder(source, ["fr"], "start", 0, null);
@@ -216,6 +237,7 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(byName.sakyti_create_project.description, /sakyti_upload_file/);
   assert.match(upload.project_id.description, /sakyti_create_project/);
   assert.match(upload.supersedes_upload_id.description, /latest_upload_id/);
+  assert.match(upload.supersedes_upload_id.description, /sakyti_list_project_files/);
   assert.deepEqual([upload.kind.default, upload.wait_seconds.default], ["source_files", 120]);
   assert.deepEqual([upload.rights_attested.default, start.rights_attested.default], [false, false]);
   assert.equal(quote.sample.default, false);
@@ -223,12 +245,18 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.equal(quote.update.properties.mode.default, undefined);
   assert.ok(quote.update.required.includes("mode"));
   assert.match(start.quote_id.description, /candidate\.quote_id/);
+  assert.match(start.updates.description, /candidate\.updates/);
   assert.match(status.order_id.description, /sakyti_localize/);
   assert.equal(status.open_checkout.default, false);
+  assert.match(byName.sakyti_order_status.description, /open_checkout=true.*requires_payment/);
   assert.match(answer.question_id.description, /sakyti_get_clarifications/);
   assert.match(answer.option.description, /options/);
+  assert.match(answer.note.description, /option/);
+  assert.match(byName.sakyti_answer_clarification.description, /status=answered/);
+  assert.match(byName.sakyti_answer_clarification.description, /rework_run_id.*null.*sakyti_run_status/);
   assert.match(pull.delivery_id.description, /sakyti_order_status/);
   assert.equal(pull.path_pattern.default, "{filename}");
+  assert.match(byName.sakyti_pull_delivery.description, /delivery_id.*sakyti_order_status.*sakyti_run_status/);
   assert.match(byName.sakyti_pull_delivery.description, /overwrit/i);
   assert.equal(fake.requests.length, 0);
 });
@@ -415,9 +443,12 @@ test("a new version's update offers are read after acceptance and one language's
     const order = await mcp.call("sakyti_localize", { upload_id: offer.upload_id, target_locales: ["fr"], update, ...named });
     assert.equal(order.isError, false, JSON.stringify(order.body));
     assert.equal(order.body.purpose, "update");
-    const run = await mcp.call("sakyti_run_status", { run_id: order.body.runs[0].run_id });
-    assert.equal(run.body.status, "succeeded");
-    assert.ok(run.body.delivery_id);
+    const [run] = order.body.runs;
+    assert.equal(run.status, "succeeded");
+    assert.ok(run.delivery_id);
+    const pulled = await mcp.call("sakyti_pull_delivery", { delivery_id: run.delivery_id, out_dir: "i18n" });
+    assert.deepEqual(pulled.body.written, ["i18n/ui.fr.json"]);
+    assert.equal(fake.sent("GET", /\/(orders|runs)\//).length, 0);
   } finally {
     await mcp.close();
   }
@@ -457,6 +488,7 @@ test("several languages' updates are one quote, one order and one Checkout", asy
     assert.deepEqual(order.body.target_locales, ["fr", "de", "ja"]);
     assert.match(order.body.checkout_url, /^https:\/\/checkout\.stripe\.com\//);
 
+    assert.equal(fake.sent("GET", /\/projects\/[^/]+\/files$/).length, 1);
     assert.equal(fake.sent("POST", /\/quote$/).length, 1);
     const [sent, ...more] = fake.sent("POST", /\/orders$/);
     assert.deepEqual(more, []);
@@ -662,7 +694,7 @@ test("an answer needs a choice or note and only a queued follow-up warrants poll
   assert.equal(blank.body.error.code, "refused_locally");
   assert.equal(fake.requests.length, 0);
   const kept = await answer(q.id, { option: q.default_option });
-  assert.equal(kept.body.rework_run_id, null);
+  assert.deepEqual([kept.body.question_id, kept.body.status, kept.body.rework_run_id], [q.id, "answered", null]);
   assert.doesNotMatch(kept.body.next_step, /sakyti_run_status|next run/);
   for (const fields of [{ option: "person" }, { note: "The placeholder holds a team name." }, { option: q.default_option, note: "A city." }]) {
     const { body } = await answer(question().id, fields);
@@ -670,6 +702,8 @@ test("an answer needs a choice or note and only a queued follow-up warrants poll
     assert.match(body.next_step, /sakyti_run_status/);
   }
   assert.deepEqual(fake.requests.map((r) => r.method), ["POST", "POST", "POST", "POST"]);
+  assert.deepEqual(fake.requests[0].json, { option: q.default_option, note: null });
+  assert.deepEqual(fake.requests[2].json, { option: null, note: "The placeholder holds a team name." });
 });
 
 test("a lost answer response points to the single question before any resubmission", async (t) => {
@@ -682,6 +716,19 @@ test("a lost answer response points to the single question before any resubmissi
   assert.match(body.hint, /sakyti_get_clarifications.*question_id/);
   assert.equal(q.status, "answered");
   assert.equal(fake.requests.length, 1);
+});
+
+test("pull by run_id checks once and writes nothing when the delivery is not ready", async (t) => {
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const [run] = fake.makeOrder(source, ["fr"], "start", 0, null).runs;
+  run.status = "waiting_provider";
+  const workspace = await scratch();
+  const mcp = await connect(workspace);
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_pull_delivery", { run_id: run.id, out_dir: "out" });
+  assert.equal(body.error.code, "refused_locally");
+  assert.deepEqual(fake.requests.map((r) => [r.method, r.path]), [["GET", `/api/v1/runs/${run.id}`]]);
+  assert.deepEqual(await readdir(workspace), []);
 });
 
 test("pull checks the destination before looking up a run and keeps overwritten files without a report", async (t) => {
