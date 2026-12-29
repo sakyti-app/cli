@@ -84,10 +84,10 @@ test("tools/list explains project and question lookup before the first API call"
     const files = tools.find((t) => t.name === "sakyti_list_project_files");
     const questions = tools.find((t) => t.name === "sakyti_get_clarifications");
     assert.deepEqual(files.inputSchema.required, ["project_id"]);
-    assert.match(files.inputSchema.properties.project_id.description, /sakyti_list_projects/);
+    assert.match(files.inputSchema.properties.project_id.description, /\.sakyti\.json.*sakyti_create_project.*sakyti_list_projects/);
     assert.match(files.description, /project_id/);
     assert.match(files.description, /once per project_id/i);
-    assert.match(files.description, /sakyti_list_projects/);
+    assert.match(files.description, /project_id.*sakyti_upload_file/i);
     assert.match(files.description, /checking.*refused.*glossaries.*references/);
     assert.match(files.description, /unpaginated|without pagination/i);
     assert.match(files.description, /lineage_upload_id.*latest_upload_id/);
@@ -97,6 +97,7 @@ test("tools/list explains project and question lookup before the first API call"
     assert.match(files.description, /update_offers=\[\].*no updates/i);
     assert.match(files.description, /never.*full order/i);
     assert.match(files.description, /sources\[\]\.languages\[\]\.delivery_id.*sakyti_pull_delivery/);
+    assert.match(files.description, /sample_delivery_id/);
     assert.match(files.description, /sakyti_order_status/);
     assert.doesNotMatch(files.description, /delivery_line_id|base_run_id/);
 
@@ -301,6 +302,7 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   const pull = inputs("sakyti_pull_delivery");
   assert.match(byName.sakyti_create_project.description, /sakyti_upload_file/);
   assert.match(byName.sakyti_create_project.description, /creation_key/);
+  assert.match(byName.sakyti_create_project.description, /creation_key_conflict/);
   assert.match(byName.sakyti_upload_file.description, /supersedes_upload_id/);
   assert.match(byName.sakyti_upload_file.description, /timed_out/);
   assert.match(byName.sakyti_upload_file.description, /replayed/);
@@ -317,6 +319,7 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(byName.sakyti_quote.description, /sample=true/);
   assert.match(byName.sakyti_quote.description, /candidate=null/);
   assert.match(byName.sakyti_quote.description, /subtotal_minor/);
+  assert.match(byName.sakyti_quote.description, /minimum_adjustment_minor/);
   assert.match(byName.sakyti_quote.description, /quote_changed/);
   assert.match(byName.sakyti_localize.description, /sakyti_quote.*next_step/);
   assert.match(byName.sakyti_localize.description, /candidate\.updates.*omit target_locales/i);
@@ -409,6 +412,54 @@ test("a rejected upload stops at the file check with a reason and no quote", asy
   assert.equal(fake.requests.length, 2);
 });
 
+test("a stale replacement points back to the project without repeating the upload", async (t) => {
+  const project = fake.project();
+  const old = fake.acceptedUpload(project.id, "ui.json", "A");
+  const newest = fake.acceptedUpload(project.id, "menu.json", "B", old.id);
+  const mcp = await connect(await scratch({ "ui.json": "C" }));
+  t.after(mcp.close);
+  const args = { project_id: project.id, path: "ui.json", supersedes_upload_id: old.id };
+  const { isError, body } = await mcp.call("sakyti_upload_file", args);
+  assert.deepEqual([isError, body.error.code], [true, "already_replaced"]);
+  assert.match(body.next_step, /sakyti_list_project_files.*latest_upload_id/i);
+  assert.doesNotMatch(body.hint, /sakyti init|push again/);
+  const { body: files } = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+  const current = files.sources.find((s) => s.lineage_upload_id === old.lineage_upload_id);
+  assert.equal(current.latest_upload_id, newest.id);
+  assert.equal(fake.sent("POST", /\/uploads$/).length, 1);
+  assert.equal(fake.requests.length, 2);
+});
+
+test("a version replaced during inspection or before a quote invalidates the old mapping", async (t) => {
+  const project = fake.project();
+  const first = fake.acceptedUpload(project.id, "ui.json", "A");
+  fake.delivered(first, "fr");
+  const old = fake.acceptedUpload(project.id, "ui.json", "B", first.id);
+  const [offer] = fake.files(project.id).update_offers;
+  const mcp = await connect(await scratch({ "ui.json": "C" }));
+  t.after(mcp.close);
+  const { body: pending } = await mcp.call("sakyti_upload_file", {
+    project_id: project.id, path: "ui.json", supersedes_upload_id: old.id, wait_seconds: 0,
+  });
+  const newest = fake.acceptedUpload(project.id, "ui.json", "D", old.id);
+  Object.assign(fake.uploads.get(pending.upload.id), { status: "rejected", rejection_code: "already_replaced" });
+  const { body: checked } = await mcp.call("sakyti_upload_file", {
+    project_id: project.id, path: "ui.json", supersedes_upload_id: old.id,
+  });
+  assert.equal(checked.replayed, true);
+  assert.match(checked.next_step, /sakyti_list_project_files.*latest_upload_id/);
+  assert.doesNotMatch(checked.next_step, /keep the current mapping/i);
+
+  const refusal = { code: "upload_superseded", field: "upload_id", params: { latest_upload_id: newest.id } };
+  fake.failNext = [{ method: "POST", pattern: /\/quote$/, times: 1, status: 409, body: refusal }];
+  const { body } = await mcp.call("sakyti_quote", { upload_id: old.id, updates: [offer] });
+  assert.equal(body.error.params.latest_upload_id, newest.id);
+  assert.match(body.next_step, /latest_upload_id.*update_offers.*sakyti_list_project_files/);
+  assert.doesNotMatch(body.hint, /sakyti init|push again/);
+  assert.equal(fake.sent("POST", /\/quote$/).length, 1);
+  assert.equal(fake.requests.length, 3);
+});
+
 test("a whole-free quote uses its sample mode and returns ready deliveries without follow-up reads", async (t) => {
   const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
   const mcp = await connect(await scratch());
@@ -439,6 +490,22 @@ test("a price inquiry can stop after one quote with the subtotal and all languag
   assert.deepEqual(price.lines.map((l) => [l.target_locale, l.price_minor]), [["fr", 1200], ["de", 0]]);
   assert.match(body.next_step, /price.*stop.*sakyti_localize/i);
   assert.deepEqual(fake.requests.map((r) => r.path), [`/api/v1/uploads/${source.id}/quote`]);
+});
+
+test("a price quote includes the order minimum once even when the language lines cost less", async (t) => {
+  fake.paidLocales.add("fr");
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const target_locales = ["fr"];
+  const plan = fake.planOf(source, { target_locales });
+  plan.full.price.lines[0].price_minor = 3;
+  Object.assign(plan.full.price, { minimum_adjustment_minor: 47, subtotal_minor: 50 });
+  fake.failNext = [{ method: "POST", pattern: /\/quote$/, status: 200, times: 1, body: plan }];
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_quote", { upload_id: source.id, target_locales });
+  assert.deepEqual([body.amount, body.candidate.price.minimum_adjustment_minor], ["$0.50", 47]);
+  assert.match(body.next_step, /amount.*includes.*minimum/i);
+  assert.deepEqual(fake.requests.map((r) => r.path), ["/api/v1/uploads/" + source.id + "/quote"]);
 });
 
 test("a missing billing country holds up paid orders but leaves the free candidate usable", async (t) => {
@@ -775,6 +842,27 @@ test("a known project needs one read and can have a delivery with no update offe
   } finally {
     await mcp.close();
   }
+});
+
+test("file listing separates a sample from the full delivery even for the same file and language", async (t) => {
+  const project = fake.project();
+  const source = fake.acceptedUpload(project.id, "ui.json", "Start.\n");
+  const sample = fake.makeOrder(source, ["fr"], "sample", 0, null);
+  fake.finish(sample.runs[0]);
+  const full = fake.delivered(source, "fr");
+  const page = fake.files(project.id);
+  page.sources[0].languages[0].sample_delivery_id = sample.runs[0].delivery_id;
+  fake.failNext = [{ method: "GET", pattern: /\/files$/, status: 200, times: 1, body: page }];
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_list_project_files", { project_id: project.id });
+  const [fr] = body.sources[0].languages;
+  assert.deepEqual([fr.delivery_id, fr.sample_delivery_id], [full.deliveryId, sample.runs[0].delivery_id]);
+  assert.notEqual(fr.delivery_id, fr.sample_delivery_id);
+  const { body: preview } = await mcp.call("sakyti_pull_delivery", { delivery_id: fr.sample_delivery_id, out_dir: "preview" });
+  assert.deepEqual(preview.written, ["preview/ui.fr.json"]);
+  assert.equal(fake.requests[1].path, `/api/v1/deliveries/${fr.sample_delivery_id}`);
+  assert.equal(fake.sent("GET", /\/(orders|runs)\//).length, 0);
 });
 
 test("a pending update leaves the previous full delivery available without an order or run lookup", async (t) => {
@@ -1141,6 +1229,20 @@ test("open findings reach the developer: the upload says so and the refused orde
   }
 });
 
+test("a conflicting project retry points to the existing project instead of creating a duplicate", async (t) => {
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const args = { name: "Release", creation_key: "release-project" };
+  const first = await mcp.call("sakyti_create_project", args);
+  const conflict = await mcp.call("sakyti_create_project", { ...args, guidelines: "Formal" });
+  assert.deepEqual([conflict.isError, conflict.body.error.code], [true, "creation_key_conflict"]);
+  assert.match(conflict.body.next_step, /existing.*sakyti_list_projects.*portal/i);
+  assert.doesNotMatch(conflict.body.hint, /another key/i);
+  assert.ok(first.body.id);
+  assert.equal(fake.requests.length, 2);
+  assert.equal(fake.creations.get(args.creation_key).project.id, first.body.id);
+});
+
 test("sakyti_create_project sends a deterministic creation_key so retrying after a dropped response creates one project", async () => {
   const workspace = await scratch({ "ui.json": "Start.\n" });
   const before = fake.projects.size;
@@ -1163,6 +1265,23 @@ test("sakyti_create_project sends a deterministic creation_key so retrying after
   } finally {
     await mcp.close();
   }
+});
+
+test("a start key conflict directs the caller back to the existing order", async (t) => {
+  const source = fake.acceptedUpload(fake.project().id, "ui.json", "Start.\n");
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const input = { upload_id: source.id, target_locales: ["fr"] };
+  const { body: quote } = await mcp.call("sakyti_quote", input);
+  const args = { ...input, mode: quote.candidate.mode, quote_id: quote.candidate.quote_id };
+  const first = await mcp.call("sakyti_localize", args);
+  const { body, isError } = await mcp.call("sakyti_localize", { ...args, quote_id: "different_quote" });
+  assert.deepEqual([isError, body.error.code], [true, "start_key_conflict"]);
+  assert.match(body.next_step, /sakyti_order_status.*portal/i);
+  assert.doesNotMatch(body.hint, /another start_key/i);
+  assert.ok(first.body.order_id);
+  assert.equal(fake.sent("POST", /\/orders$/).length, 2);
+  assert.equal(fake.requests.length, 3);
 });
 
 test("a lost order response directs an unchanged retry that recovers one order without a new quote", async (t) => {

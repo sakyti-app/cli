@@ -129,8 +129,28 @@ function text(value: unknown, isError = false): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }], ...(isError ? { isError: true } : {}) };
 }
 
-/** Replace CLI-specific advice when a flag would bypass review or reopen Checkout prematurely. */
+// A competing replacement can win either before upload or during inspection.
+const CHECK_VERSION =
+  "Check sakyti_list_project_files once. For a source, match its lineage and verify latest_upload_id before uploading again.";
+
+/** Give the MCP client a recovery path without unsafe retries or CLI-specific flags. */
 const MCP_REFUSALS: Record<string, { hint: string; next_step: string }> = {
+  creation_key_conflict: {
+    hint: "This creation_key belongs to a different project request.",
+    next_step: "Reuse the existing project ID. If unknown, find it with sakyti_list_projects. Edit settings in the portal.",
+  },
+  start_key_conflict: {
+    hint: "An order already used this start_key with different inputs.",
+    next_step: "Check the original order_id with sakyti_order_status or find it in the portal. Do not start a second order.",
+  },
+  already_replaced: {
+    hint: "This version can no longer be replaced.",
+    next_step: CHECK_VERSION,
+  },
+  upload_superseded: {
+    hint: "This update names an older upload.",
+    next_step: "Verify that error.params.latest_upload_id is the intended version. If so, use its matching update_offers from sakyti_list_project_files.",
+  },
   authorization_pending: {
     hint: "Payment authorization is already in progress.",
     next_step: "Wait for confirmation. Check the same order_id with sakyti_order_status later without open_checkout.",
@@ -244,6 +264,7 @@ function uploadView(upload: Upload) {
 /** What to do with an upload once its check has the state it has. */
 function uploadNextStep(upload: Upload): string {
   if (upload.status === "rejected") {
+    if (upload.rejection_code === "already_replaced") return `Report upload.rejection_code to the developer. ${CHECK_VERSION}`;
     return "Report upload.rejection_code to the developer. This upload replaces no previous version. Keep the current mapping.";
   }
   if (upload.status !== "accepted") {
@@ -289,7 +310,9 @@ function filesView(files: ProjectFiles) {
 }
 
 function quoteNextStep(candidate: Candidate, country: string | null): string {
-  const preview = "For a price check, report amount and quantity and stop.";
+  const preview = candidate.price.minimum_adjustment_minor > 0
+    ? "For a price check, report amount and quantity and stop. The amount already includes the minimum charge adjustment."
+    : "For a price check, report amount and quantity and stop.";
   const paid = candidate.price.subtotal_minor > 0;
   if (paid && !country) {
     return `${preview} Before ordering, ask the developer to save the billing country on the portal's Usage & team page.`;
@@ -408,9 +431,10 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_create_project",
-    "Create a new text project with workspace-wide write scope. For an existing project reuse its ID or find it with sakyti_list_projects.\n" +
-      "Without creation_key, identical inputs in the same workspace return the same project. Changing name, source_locale or guidelines can create another. " +
-      "Use the returned portal_url for edits and pass id directly to sakyti_upload_file as project_id.",
+    "Create a new text project with workspace-wide write scope. For an existing one, reuse its ID or find it with sakyti_list_projects.\n" +
+      "- Pass the returned id to sakyti_upload_file as project_id. Edit settings via portal_url.\n" +
+      "- To recover the same project, retry as the same member with unchanged settings. The default creation_key also depends on the local directory. " +
+      "On creation_key_conflict, check the original project before creating another.",
     {
       name: z.string().min(1).max(200).describe("Nonblank project name chosen by the developer."),
       source_locale: LOCALE.optional().describe("Language of the original strings, e.g. en or pt-BR. Omit to leave unset."),
@@ -420,7 +444,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
         .min(1)
         .max(128)
         .optional()
-        .describe("Optional stable key for retries across directories. Reuse it with the original settings. Different settings cause creation_key_conflict."),
+        .describe("Omit for retries in the same directory. Supply a stable key from the first request to retry across directories. Changing the key can create a duplicate."),
     },
     ADDITIVE,
     async (args, client) => {
@@ -445,15 +469,14 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_list_project_files",
-    "Find current files, deliveries and update offers once per project_id after a batch of replacements. " +
-      "Use sakyti_list_projects for name lookup. For an accepted new file, skip this call and use sakyti_quote.\n" +
-      "One unpaginated read covers sources, checking and refused uploads, glossaries and references. " +
-      "Match lineage_upload_id to find latest_upload_id. sources=[] means no current accepted sources.\n" +
-      "Filter update_offers by upload_id and target_locale. If update_offers=[] there are no updates to quote. Never substitute a full order.\n" +
-      "Pass sources[].languages[].delivery_id to sakyti_pull_delivery for the last full version. Track pending changes with sakyti_order_status.",
+    "List files, updates and deliveries in one unpaginated read. After replacements, call once per project_id using the UUID you passed to sakyti_upload_file. " +
+      "For an accepted new file, skip to sakyti_quote.\n" +
+      "- Match lineage_upload_id to latest_upload_id across renames. sources=[] means no accepted sources. Other lists cover checking and refused uploads, glossaries and references.\n" +
+      "- Match update_offers by upload_id and target_locale. update_offers=[] means no updates to quote. Never substitute a full order.\n" +
+      "- Pass sources[].languages[].delivery_id (last full copy) or sample_delivery_id to sakyti_pull_delivery. Track pending updates with sakyti_order_status.",
     {
       project_id: ID.describe(
-        "Reuse project_id from .sakyti.json or id from sakyti_create_project or sakyti_list_projects. On 404 check the ID and the key's read access.",
+        "Reuse project_id from .sakyti.json or id from sakyti_create_project. Use sakyti_list_projects only for name lookup. On 404 check the UUID and the key's access to this project.",
       ),
     },
     READ,
@@ -534,12 +557,11 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_quote",
-    "Price one accepted source across languages without ordering or reserving funds (read scope). " +
-      "Use target_locales for a new file, updates for replacements and sample=true only for a requested free sample.\n" +
-      "If candidate=null, report refused and stop. Otherwise amount and quantity answer a price inquiry. " +
-      "candidate.price includes subtotal_minor in currency minor units and lines per language.\n" +
-      "To order, follow next_step and use candidate for sakyti_localize even if plan.selected differs. Paid orders require plan.country. " +
-      "Requote on quote_changed.",
+    "Price one accepted source without ordering or reserving funds (read scope, non-tester). " +
+      "Group new languages in target_locales or matching update offers in updates. Set sample=true only for a requested free sample.\n" +
+      "- If candidate=null, report refused and stop.\n" +
+      "- Report amount and quantity for price checks. candidate.price.subtotal_minor includes language lines plus minimum_adjustment_minor in currency minor units.\n" +
+      "- To order, follow next_step and use candidate fields for sakyti_localize even if plan.selected differs. Paid orders need plan.country. On quote_changed, recheck the price with a new quote.",
     {
       ...CHOICE,
       updates: CHOICE.updates.describe(
