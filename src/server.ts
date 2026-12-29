@@ -203,7 +203,19 @@ const DESTRUCTIVE: Hints = { readOnlyHint: false, destructiveHint: true };
 /** Reads an order, and with `open_checkout` may POST Checkout: a write, but repeating it is harmless. */
 const CHECKOUT: Hints = { readOnlyHint: false, idempotentHint: true, destructiveHint: false };
 
-function apiAdvice(error: SakytiApiError) {
+function apiAdvice(error: SakytiApiError, toolName: ToolName) {
+  if (toolName === "sakyti_list_project_files" && error.code === "not_found") {
+    return {
+      hint: "No active project with this ID is visible to the current key.",
+      next_step: "Verify the project_id and the key's project access with the developer before retrying. Do not create a replacement.",
+    };
+  }
+  if (toolName === "sakyti_create_project" && error.code === "role_forbidden") {
+    return {
+      hint: "Project creation requires a non-tester role and workspace-wide access for both member and key.",
+      next_step: "Ask a member with workspace-wide write access to create the project. Reuse its ID once this key has access.",
+    };
+  }
   const scope = error.params.scope;
   if (error.code === "insufficient_scope" && (scope === "read" || scope === "write" || scope === "billing")) {
     return {
@@ -225,7 +237,7 @@ function failure(error: unknown, toolName: ToolName): CallToolResult {
     return text(
       {
         error: { status: error.status, code: error.code, params: error.params, field: error.field },
-        ...apiAdvice(error),
+        ...apiAdvice(error, toolName),
       },
       true,
     );
@@ -431,20 +443,20 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_create_project",
-    "Create a new text project with workspace-wide write scope. For an existing one, reuse its ID or find it with sakyti_list_projects.\n" +
-      "- Pass the returned id to sakyti_upload_file as project_id. Edit settings via portal_url.\n" +
-      "- To recover the same project, retry as the same member with unchanged settings. The default creation_key also depends on the local directory. " +
-      "On creation_key_conflict, check the original project before creating another.",
+    "Save a new text project with workspace-wide write scope. For an existing project, reuse its ID or find it with sakyti_list_projects.\n" +
+      "Pass the returned id directly to sakyti_upload_file as project_id. Use portal_url for edits. The portal allows deletion only for unstarted drafts.\n" +
+      "Identical retries by the same member return the original project. The default creation_key uses the local directory, name, source_locale and guidelines. " +
+      "Reusing a key with different settings causes creation_key_conflict.",
     {
       name: z.string().min(1).max(200).describe("Nonblank project name chosen by the developer."),
-      source_locale: LOCALE.optional().describe("Language of the original strings, e.g. en or pt-BR. Omit to leave unset."),
+      source_locale: LOCALE.optional().describe("Language of the original strings, e.g. en or pt-BR. Omit to leave unset. The portal can change it only before the project starts."),
       guidelines: z.string().max(2000).optional().describe("Project-wide guidance on audience, tone or terminology."),
       creation_key: z
         .string()
         .min(1)
         .max(128)
         .optional()
-        .describe("Omit for retries in the same directory. Supply a stable key from the first request to retry across directories. Changing the key can create a duplicate."),
+        .describe("Normally omit. To retry across directories, set a stable key on the first request. Keep it unchanged on retries to avoid duplicates."),
     },
     ADDITIVE,
     async (args, client) => {
@@ -469,14 +481,16 @@ export function createMcpServer(options: ServerOptions): McpServer {
 
   tool(
     "sakyti_list_project_files",
-    "List files, updates and deliveries in one unpaginated read. After replacements, call once per project_id using the UUID you passed to sakyti_upload_file. " +
-      "For an accepted new file, skip to sakyti_quote.\n" +
-      "- Match lineage_upload_id to latest_upload_id across renames. sources=[] means no accepted sources. Other lists cover checking and refused uploads, glossaries and references.\n" +
+    "List a project's files and deliveries (read scope). After replacements, call once per project_id using the UUID you passed to sakyti_upload_file. " +
+      "For an accepted new file, go straight to sakyti_quote.\n" +
+      "The unpaginated result can be large. On 404 check project access.\n" +
+      "- Use lineage_upload_id across renames to find latest_upload_id. sources=[] means no accepted sources.\n" +
+      "- Inspect checking[].status and refused[].rejection_code. Select attachments by glossaries[].id or references[].id.\n" +
       "- Match update_offers by upload_id and target_locale. update_offers=[] means no updates to quote. Never substitute a full order.\n" +
       "- Pass sources[].languages[].delivery_id (last full copy) or sample_delivery_id to sakyti_pull_delivery. Track pending updates with sakyti_order_status.",
     {
       project_id: ID.describe(
-        "Reuse project_id from .sakyti.json or id from sakyti_create_project. Use sakyti_list_projects only for name lookup. On 404 check the UUID and the key's access to this project.",
+        "Use project_id from .sakyti.json, id from sakyti_create_project or plan.project_id from sakyti_quote. Use sakyti_list_projects only for name lookup.",
       ),
     },
     READ,

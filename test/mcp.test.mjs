@@ -85,10 +85,13 @@ test("tools/list explains project and question lookup before the first API call"
     const questions = tools.find((t) => t.name === "sakyti_get_clarifications");
     assert.deepEqual(files.inputSchema.required, ["project_id"]);
     assert.match(files.inputSchema.properties.project_id.description, /\.sakyti\.json.*sakyti_create_project.*sakyti_list_projects/);
+    assert.match(files.inputSchema.properties.project_id.description, /plan\.project_id.*sakyti_quote/);
     assert.match(files.description, /project_id/);
     assert.match(files.description, /once per project_id/i);
     assert.match(files.description, /project_id.*sakyti_upload_file/i);
-    assert.match(files.description, /checking.*refused.*glossaries.*references/);
+    assert.match(files.description, /checking\[\]\.status.*refused\[\]\.rejection_code/);
+    assert.match(files.description, /glossaries\[\]\.id.*references\[\]\.id/);
+    assert.match(files.description, /404.*access/);
     assert.match(files.description, /unpaginated|without pagination/i);
     assert.match(files.description, /lineage_upload_id.*latest_upload_id/);
     assert.match(files.description, /sources=\[\].*accepted/i);
@@ -303,6 +306,7 @@ test("tools/list gives agents upload, order and delivery defaults and the IDs fo
   assert.match(byName.sakyti_create_project.description, /sakyti_upload_file/);
   assert.match(byName.sakyti_create_project.description, /creation_key/);
   assert.match(byName.sakyti_create_project.description, /creation_key_conflict/);
+  assert.match(byName.sakyti_create_project.description, /portal.*delet.*(unstarted|before)/i);
   assert.match(byName.sakyti_upload_file.description, /supersedes_upload_id/);
   assert.match(byName.sakyti_upload_file.description, /timed_out/);
   assert.match(byName.sakyti_upload_file.description, /replayed/);
@@ -486,6 +490,7 @@ test("a price inquiry can stop after one quote with the subtotal and all languag
   t.after(mcp.close);
   const { body } = await mcp.call("sakyti_quote", { upload_id: source.id, target_locales: ["fr", "de"] });
   const { price } = body.candidate;
+  assert.equal(body.plan.project_id, source.project_id);
   assert.deepEqual([body.amount, price.subtotal_minor, price.currency], ["$12.00", 1200, "usd"]);
   assert.deepEqual(price.lines.map((l) => [l.target_locale, l.price_minor]), [["fr", 1200], ["de", 0]]);
   assert.match(body.next_step, /price.*stop.*sakyti_localize/i);
@@ -813,6 +818,39 @@ test("one project read covers a batch of replacements and preserves the previous
   assert.equal(body.refused[0].filename, "bad.bin");
   assert.deepEqual(body.sources.map((s) => s.versions).sort(), [1, 2, 2]);
   assert.equal(fake.sent("GET", /\/files$/).length, 1);
+});
+
+test("a missing project stays distinct from an empty file list without discovery or creation", async (t) => {
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const project_id = fake.project().id;
+  fake.projects.delete(project_id);
+  const { isError, body } = await mcp.call("sakyti_list_project_files", { project_id });
+  assert.deepEqual([isError, body.error.status, body.error.code], [true, 404, "not_found"]);
+  assert.match(body.next_step, /project_id.*access/i);
+  assert.doesNotMatch(body.next_step, /sakyti_create_project|sakyti_whoami/);
+  assert.deepEqual(fake.requests.map((r) => r.path), ["/api/v1/projects/" + project_id + "/files"]);
+});
+
+test("one file list distinguishes pending and rejected uploads from active attachments with no accepted source", async (t) => {
+  const id = fake.project().id;
+  const seed = (name, kind) => fake.newUpload(id, name, Buffer.from("Text"), kind, null);
+  const pending = seed("pending.txt", "source_files");
+  const refused = seed("bad.bin", "source_files");
+  Object.assign(refused, { status: "rejected", rejection_code: "unsupported_format" });
+  const terms = seed("terms.csv", "glossary");
+  const guide = seed("guide.txt", "reference_materials");
+  terms.status = "accepted";
+  guide.status = "accepted";
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  const { body } = await mcp.call("sakyti_list_project_files", { project_id: id });
+  assert.deepEqual(body.sources, []);
+  assert.deepEqual(body.checking.map((u) => [u.id, u.status]), [[pending.id, "received"]]);
+  assert.deepEqual(body.refused.map((u) => [u.id, u.rejection_code]), [[refused.id, "unsupported_format"]]);
+  assert.deepEqual(body.glossaries, [{ id: terms.id, filename: terms.filename }]);
+  assert.deepEqual(body.references, [{ id: guide.id, filename: guide.filename }]);
+  assert.equal(fake.requests.length, 1);
 });
 
 test("an empty project returns empty source and offer lists in one request", async (t) => {
@@ -1227,6 +1265,31 @@ test("open findings reach the developer: the upload says so and the refused orde
   } finally {
     await mcp.close();
   }
+});
+
+test("project creation recovers the same ID across directories with an explicit creation key", async (t) => {
+  const first = await connect(await scratch());
+  t.after(first.close);
+  const second = await connect(await scratch());
+  t.after(second.close);
+  const args = { name: "UI", source_locale: "en", guidelines: "Formal", creation_key: "ui-across-directories" };
+  const before = fake.projects.size;
+  const { body: saved } = await first.call("sakyti_create_project", args);
+  const { body: retried } = await second.call("sakyti_create_project", args);
+  assert.equal(fake.projects.size, before + 1);
+  assert.deepEqual([retried.id, retried.portal_url], [saved.id, fake.url + "/portal/projects/" + saved.id]);
+  assert.deepEqual(fake.requests.map((r) => r.json.creation_key), [args.creation_key, args.creation_key]);
+});
+
+test("project-specific access cannot be fixed by retrying creation with a fresh key", async (t) => {
+  const mcp = await connect(await scratch());
+  t.after(mcp.close);
+  fake.failNext = [{ method: "POST", pattern: /\/projects$/, times: 1, status: 403, body: { code: "role_forbidden", params: {} } }];
+  const { isError, body } = await mcp.call("sakyti_create_project", { name: "Game" });
+  assert.deepEqual([isError, body.error.code], [true, "role_forbidden"]);
+  assert.match(body.next_step, /workspace-wide write.*project/i);
+  assert.doesNotMatch(body.next_step, /billing|sakyti_whoami|creation_key/);
+  assert.deepEqual(fake.requests.map((r) => r.path), ["/api/v1/projects"]);
 });
 
 test("a conflicting project retry points to the existing project instead of creating a duplicate", async (t) => {
